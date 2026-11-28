@@ -6,7 +6,7 @@ on:
     branches:
       - main
     paths:
-      - 'Ezhil-TV-PIJIN-v1.1.0-Touch-and-Offline-Downloads-Complete/**'
+      - 'Ezhil-TV-v1.1.0-CompileFix-Complete-Project/**'
       - '.github/workflows/build-v110.yml'
     tags:
       - 'v1.1.0'
@@ -21,31 +21,31 @@ jobs:
 
     defaults:
       run:
-        working-directory: Ezhil-TV-PIJIN-v1.1.0-Touch-and-Offline-Downloads-Complete/ElilTV-PIJIN-v110
+        working-directory: Ezhil-TV-v1.1.0-CompileFix-Complete-Project/ElilTV-PIJIN-v110
 
     steps:
       - name: Checkout source
         uses: actions/checkout@v4
 
-      - name: Verify project folder
+      - name: Verify corrected project
         working-directory: ${{ github.workspace }}
         shell: bash
         run: |
           set -euo pipefail
 
-          PROJECT="Ezhil-TV-PIJIN-v1.1.0-Touch-and-Offline-Downloads-Complete/ElilTV-PIJIN-v110"
+          PROJECT="Ezhil-TV-v1.1.0-CompileFix-Complete-Project/ElilTV-PIJIN-v110"
 
           test -f "$PROJECT/app/build.gradle" || {
-            echo "Missing $PROJECT/app/build.gradle"
+            echo "ERROR: Corrected project folder not found"
             exit 1
           }
 
           test -f "$PROJECT/settings.gradle" || {
-            echo "Missing $PROJECT/settings.gradle"
+            echo "ERROR: settings.gradle missing"
             exit 1
           }
 
-          echo "PASS: Ezhil TV v1.1.0 project located"
+          echo "PASS: Corrected Ezhil TV v1.1.0 project found"
 
       - name: Set up Java 17
         uses: actions/setup-java@v4
@@ -113,19 +113,25 @@ jobs:
             >> "$GITHUB_ENV"
 
       - name: Build signed APK
+        shell: bash
         env:
           ELIL_KEYSTORE_PASSWORD: ${{ secrets.ELIL_KEYSTORE_PASSWORD }}
           ELIL_KEY_PASSWORD: ${{ secrets.ELIL_KEY_PASSWORD }}
-        run: gradle assembleRelease --stacktrace
+        run: |
+          set -euo pipefail
+          gradle assembleRelease --stacktrace
 
       - name: Verify signed APK
         shell: bash
         run: |
           set -euo pipefail
 
-          APK='app/build/outputs/apk/release/app-release.apk'
+          APK="app/build/outputs/apk/release/app-release.apk"
 
-          test -s "$APK"
+          test -s "$APK" || {
+            echo "ERROR: Release APK not found"
+            exit 1
+          }
 
           "$ANDROID_SDK_ROOT/build-tools/35.0.0/apksigner" \
             verify --verbose --print-certs "$APK"
@@ -136,6 +142,8 @@ jobs:
 
           cp "$APK" "$GITHUB_WORKSPACE/Elil-TV.apk"
 
+          echo "PASS: Signed Ezhil TV v1.1.0 APK verified"
+
       - name: Upload signed APK artifact
         uses: actions/upload-artifact@v4
         with:
@@ -144,12 +152,12 @@ jobs:
           if-no-files-found: error
           retention-days: 90
 
-      - name: Publish release APK
+      - name: Publish GitHub release
         if: github.ref == 'refs/tags/v1.1.0'
-        env:
-          GH_TOKEN: ${{ github.token }}
         working-directory: ${{ github.workspace }}
         shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
 
@@ -158,5 +166,5 @@ jobs:
           else
             gh release create v1.1.0 Elil-TV.apk \
               --title 'Ezhil TV v1.1.0 — Touchscreen and Offline Downloads' \
-              --notes 'Dual Fire TV and 1280x480 ultrawide touchscreen modes, authorised HLS downloads, offline playback and deletion.'
+              --notes 'Ezhil TV v1.1.0 adds 1280x480 touchscreen support, offline downloads, offline playback and download deletion while preserving the Fire TV experience.'
           fi
