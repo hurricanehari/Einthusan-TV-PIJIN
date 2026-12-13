@@ -1,3 +1,68 @@
+# BEGIN complete v1.1.3 workflow
+name: Build Signed Ezhil TV v1.1.3
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - 'v1.1.3'
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Signed Ezhil TV v1.1.3 APK
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: ElilTV-PIJIN-v113
+
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Prepare complete v1.1.3 project from verified v1.1.2 ZIP
+        working-directory: ${{ github.workspace }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          ZIP='Ezhil-TV-v1.1.2-Playback-Stability-Complete.zip'
+          test -s "$ZIP"
+          test "$(git hash-object "$ZIP")" = 'a078b3c0298034e28b628f59ad62ad500e023f29' || {
+            echo 'Unexpected v1.1.2 ZIP contents; refusing to modify a different baseline.'
+            exit 1
+          }
+          WORK=$(mktemp -d)
+          unzip -q "$ZIP" -d "$WORK"
+          test ! -e ElilTV-PIJIN-v113
+          mv "$WORK/ElilTV-PIJIN-v112" ElilTV-PIJIN-v113
+          python3 - <<'PY'
+          from pathlib import Path
+          root = Path('ElilTV-PIJIN-v113')
+          def replace_once(text, old, new):
+              if text.count(old) != 1:
+                  raise RuntimeError(f'Expected exactly one source anchor: {old!r}')
+              return text.replace(old, new, 1)
+
+          gradle = root / 'app/build.gradle'
+          s = gradle.read_text(encoding='utf-8')
+          s = replace_once(s, 'versionCode 28', 'versionCode 29')
+          s = replace_once(s, "versionName '1.1.2'", "versionName '1.1.3'")
+          gradle.write_text(s, encoding='utf-8')
+
+          player = root / 'app/src/main/java/com/example/einthusantv/PlayerActivity.java'
+          s = player.read_text(encoding='utf-8')
+          old = '"Ultra HD (when available)","\u21bb Reload frozen picture"};'
+          new = '"Ultra HD (when available)","\u21bb Reload frozen picture",\n            "Play with VLC (test)"};'
+          s = replace_once(s, old, new)
+          old = 'if(which==3){reloadPicture(true);return;}'
+          new = old + '\n                if(which==4){playWithVlc();return;}'
+          s = replace_once(s, old, new)
+
+          method = r'''    /** Diagnostic external playback; no account cookies or headers are exported. */
+              private void playWithVlc(){
+                  if(player==null || qualityBusy || videoRecovering)return;
                   if(offlineMode){
                       Toast.makeText(this,"VLC test is available for online playback only.",Toast.LENGTH_LONG).show();
                       return;
@@ -142,3 +207,4 @@
               --title 'Ezhil TV v1.1.3 — VLC Compatibility Test' \
               --notes 'Adds optional external VLC playback for online decoder testing. Existing player, profiles, downloads and signed updates retained. VLC must be installed separately.'
           fi
+# END complete v1.1.3 workflow
