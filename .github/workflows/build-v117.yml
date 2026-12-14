@@ -20,6 +20,7 @@ jobs:
 
     steps:
       - name: Confirm distribution policy
+        working-directory: ${{ github.workspace }}
         shell: bash
         env:
           REPO_PRIVATE: ${{ github.event.repository.private }}
