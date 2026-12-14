@@ -1,0 +1,1256 @@
+# BEGIN complete v1.1.7 workflow
+name: Build Signed Ezhil TV v1.1.7
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - 'v1.1.7'
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Signed Ezhil TV v1.1.7 APK
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: ElilTV-PIJIN-v117
+
+    steps:
+      - name: Confirm distribution policy
+        shell: bash
+        env:
+          REPO_PRIVATE: ${{ github.event.repository.private }}
+          PUBLIC_TMDB_OPT_IN: ${{ vars.ELIL_ALLOW_PUBLIC_TMDB_APK }}
+        run: |
+          if [ "$REPO_PRIVATE" != "true" ] && [ "$PUBLIC_TMDB_OPT_IN" != "true" ]; then
+            echo 'This APK contains an extractable TMDB token. Use a private repository or set ELIL_ALLOW_PUBLIC_TMDB_APK=true only if you accept public exposure.'
+            exit 1
+          fi
+
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Prepare complete v1.1.7 project from verified v1.1.2 ZIP
+        working-directory: ${{ github.workspace }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          ZIP='Ezhil-TV-v1.1.2-Playback-Stability-Complete.zip'
+          test -s "$ZIP"
+          test "$(git hash-object "$ZIP")" = 'a078b3c0298034e28b628f59ad62ad500e023f29' || {
+            echo 'Unexpected v1.1.2 ZIP contents; refusing to modify a different baseline.'
+            exit 1
+          }
+          WORK=$(mktemp -d)
+          unzip -q "$ZIP" -d "$WORK"
+          test ! -e ElilTV-PIJIN-v117
+          mv "$WORK/ElilTV-PIJIN-v112" ElilTV-PIJIN-v117
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+          root = Path('ElilTV-PIJIN-v117')
+          java = root / 'app/src/main/java/com/example/einthusantv'
+          
+          def once(s, old, new):
+              if s.count(old) != 1:
+                  raise RuntimeError(f'Expected exactly one anchor: {old!r}, got {s.count(old)}')
+              return s.replace(old, new, 1)
+          
+          def between(s, first, end, replacement):
+              start = s.index(first)
+              stop = s.index(end, start + len(first))
+              return s[:start] + replacement + s[stop:]
+          
+          gradle = root / 'app/build.gradle'
+          s = gradle.read_text(encoding='utf-8')
+          s = once(s, 'versionCode 28', 'versionCode 30')
+          s = once(s, "versionName '1.1.2'", "versionName '1.1.4'")
+          s = once(s, "dependencies {", "dependencies {\n    implementation 'org.videolan.android:libvlc-all:3.6.5'")
+          gradle.write_text(s, encoding='utf-8')
+          manifest = root / 'app/src/main/AndroidManifest.xml'
+          s = manifest.read_text(encoding='utf-8')
+          s = once(s, '        <activity android:name=".PlayerActivity"', '        <activity android:name=".VlcPlayerActivity" android:exported="false" android:screenOrientation="landscape" />\n        <activity android:name=".PlayerActivity"')
+          manifest.write_text(s, encoding='utf-8')
+          source = java / 'PlayerActivity.java'
+          base = source.read_text(encoding='utf-8')
+          # Keep the original ExoPlayer implementation. Both activities share preferences and history.
+          exo = once(base, '        super.onCreate(state);', '''        super.onCreate(state);
+                  if(!getIntent().getBooleanExtra("offline_mode",false) &&
+                      !"exo".equals(PlaybackEngineChoice.current(this))){
+                      startActivity(new android.content.Intent(getIntent()).setClass(this,VlcPlayerActivity.class));
+                      finish();return;
+                  }''')
+          menu = '"Ultra HD (when available)","\\u21bb Reload frozen picture"};'.replace('\\u21bb','\u21bb')
+          menu_new = '"Ultra HD (when available)","\\u21bb Reload frozen picture",\n            "Playback engine…"};'.replace('\\u21bb','\u21bb')
+          exo = once(exo, menu, menu_new)
+          exo = once(exo, 'if(which==3){reloadPicture(true);return;}', 'if(which==3){reloadPicture(true);return;}\n                if(which==4){chooseEngine();return;}')
+          exo = once(exo, '                        activeMediaData=newData;', '''                        activeMediaData=newData;
+                                  getIntent().putExtra("video_url",resolvedStream.url);
+                                  getIntent().putExtra("video_headers",new HashMap<String,String>(resolvedStream.headers));
+                                  getIntent().putExtra("requested_ultra",resolvedUltra);''')
+          exo = once(exo, '    private void switchQuality(String preference){', '''    private void chooseEngine(){
+                  if(offlineMode){Toast.makeText(this,"Downloads use ExoPlayer in this release.",Toast.LENGTH_LONG).show();return;}
+                  PlaybackEngineChoice.show(this,mode->{
+                      if(player==null||qualityBusy||videoRecovering)return;
+                      if("exo".equals(mode))return;
+                      cancelPendingHold();if(holding)stopHold();if(trickDirection!=0)endTrickplay(false);
+                      long at=Math.max(0L,player.getCurrentPosition());persist(completed);
+                      android.content.Intent next=new android.content.Intent(getIntent()).setClass(this,PlayerActivity.class);
+                      next.putExtra("start_position_ms",at);
+                      PlaybackEngineChoice.save(this,mode);
+                      videoView.setPlayer(null);player.release();player=null;
+                      startActivity(next);finish();
+                  });
+              }
+              private void switchQuality(String preference){''')
+          source.write_text(exo, encoding='utf-8')
+          
+          # Clone the current overlay, remote navigation, scrubbing and history logic;
+          # replace only backend-specific initialization, quality switching and recovery.
+          vlc = re.sub(r'\bPlayerActivity\b','VlcPlayerActivity',base)
+          vlc = once(vlc,'    private ExoPlayer player;','''    private VlcBackend player;
+              private String streamUrl;
+              private Map<String,String> streamHeaders=new HashMap<>();
+              private boolean errorDialogShowing=false;''')
+          vlc = once(vlc,'    private PlayerView videoView;','    private org.videolan.libvlc.util.VLCVideoLayout videoView;')
+          vlc = between(vlc, '        DefaultHttpDataSource.Factory http=new DefaultHttpDataSource.Factory()', '    private String extra(String key)', '''        streamUrl=url;streamHeaders=new HashMap<>(headers);
+                  videoView=new org.videolan.libvlc.util.VLCVideoLayout(this);
+                  videoView.setBackgroundColor(Color.BLACK);
+                  videoView.setKeepScreenOn(false);
+                  FrameLayout root=new FrameLayout(this);
+                  root.setBackgroundColor(Color.BLACK);
+                  root.addView(videoView,new FrameLayout.LayoutParams(-1,-1));
+                  setContentView(root);setupOverlay(root);
+                  if(touchMode){
+                      videoView.setClickable(true);
+                      videoView.setOnClickListener(v->{if(controlsVisible)hideControls();else showControls();});
+                  }
+                  startVlc(url,headers,start,true);
+                  hideControls();handler.post(ticker);
+              }
+              private void startVlc(String url,Map<String,String> headers,long position,boolean resume){
+                  if(player!=null){player.release();player=null;}
+                  ready=false;completed=false;
+                  streamUrl=url;streamHeaders=new HashMap<>(headers);
+                  try{
+                      player=new VlcBackend(this,videoView,"software".equals(PlaybackEngineChoice.current(this)),
+                          (backend,event)->{
+                              if(player!=backend||isFinishing()||isDestroyed())return;
+                              if(event==org.videolan.libvlc.MediaPlayer.Event.Playing){
+                                  ready=true;persist(false);
+                              }else if(event==org.videolan.libvlc.MediaPlayer.Event.EndReached){
+                                  completed=true;ready=true;endTrickplay(false);persist(true);showControls();
+                              }else if(event==org.videolan.libvlc.MediaPlayer.Event.EncounteredError){
+                                  persist(false);showControls();showEngineError();
+                              }
+                              refreshKeepScreenOn();updateProgress();
+                          });
+                      applyPictureSize(initialPictureSize());
+                      player.open(url,headers,position,resume);
+                  }catch(RuntimeException|LinkageError error){
+                      android.util.Log.e("EzhilVideo","VLC initialization failed",error);
+                      if(player!=null){player.release();player=null;}
+                      showEngineError();
+                  }
+              }
+              private void showEngineError(){
+                  if(errorDialogShowing||isFinishing()||isDestroyed())return;
+                  errorDialogShowing=true;
+                  new AlertDialog.Builder(this).setTitle("VLC playback unavailable")
+                      .setMessage("Try the original player, or retry VLC. Some streams require headers handled by ExoPlayer.")
+                      .setPositiveButton("Use ExoPlayer",(d,w)->switchEngine("exo"))
+                      .setNegativeButton("Retry VLC",(d,w)->reloadPicture(true))
+                      .setOnDismissListener(d->errorDialogShowing=false).show();
+              }
+              private void inspectVideoHealth(){ /* VLC manages its own decoder; no Exo watchdog. */ }
+              private void reloadPicture(boolean manual){
+                  if(qualityBusy||videoRecovering)return;
+                  cancelPendingHold();if(holding)stopHold();if(trickDirection!=0)endTrickplay(false);
+                  long at=player==null?Math.max(0L,getIntent().getLongExtra("start_position_ms",0)):player.getCurrentPosition();
+                  boolean resume=player==null||player.getPlayWhenReady()||!ready;
+                  persist(completed);
+                  startVlc(streamUrl,streamHeaders,at,resume);
+              }
+              private void chooseEngine(){
+                  PlaybackEngineChoice.show(this,this::switchEngine);
+              }
+              private void switchEngine(String mode){
+                  if(qualityBusy||videoRecovering)return;
+                  String current=PlaybackEngineChoice.current(this);
+                  if(mode.equals(current)&&player!=null)return;
+                  cancelPendingHold();if(holding)stopHold();if(trickDirection!=0)endTrickplay(false);
+                  long at=player==null?Math.max(0L,getIntent().getLongExtra("start_position_ms",0)):player.getCurrentPosition();
+                  persist(completed);
+                  PlaybackEngineChoice.save(this,mode);
+                  if("exo".equals(mode)){
+                      android.content.Intent next=new android.content.Intent(getIntent()).setClass(this,PlayerActivity.class);
+                      next.putExtra("video_url",streamUrl);
+                      next.putExtra("video_headers",new HashMap<String,String>(streamHeaders));
+                      next.putExtra("start_position_ms",at);next.putExtra("requested_ultra",ultra);
+                      if(player!=null){player.release();player=null;}
+                      startActivity(next);finish();
+                  }else startVlc(streamUrl,streamHeaders,at,true);
+              }
+          ''')
+          vlc = once(vlc, 'videoView.setResizeMode(AspectRatioFrameLayout.RESIZE_MODE_ZOOM);','if(player!=null)player.setPictureScale(true);')
+          vlc = once(vlc, 'videoView.setResizeMode(AspectRatioFrameLayout.RESIZE_MODE_FIT);','if(player!=null)player.setPictureScale(false);')
+          vlc = once(vlc, menu, menu_new)
+          vlc = once(vlc, 'if(which==3){reloadPicture(true);return;}', 'if(which==3){reloadPicture(true);return;}\n                if(which==4){chooseEngine();return;}')
+          vlc = once(vlc, '.setTitle("Playback quality")', '.setTitle("Playback quality · VLC")')
+          vlc = between(vlc, '                        DefaultHttpDataSource.Factory http=new DefaultHttpDataSource.Factory()', '                        getSharedPreferences("elil_playback",MODE_PRIVATE)', '''                        ultra=resolvedUltra;
+                                  getIntent().putExtra("requested_ultra",resolvedUltra);
+                                  getIntent().putExtra("video_url",resolvedStream.url);
+                                  getIntent().putExtra("video_headers",new HashMap<String,String>(resolvedStream.headers));
+                                  getIntent().putExtra("start_position_ms",at);
+                                  startVlc(resolvedStream.url,resolvedStream.headers,at,wasPlaying);
+          ''')
+          # Do not use Exo's frame metadata or network factories in the VLC activity.
+          for bad in ['player.getVideoFormat(', 'player.setMediaSource(', 'player.setMediaItem(', 'videoView.setPlayer(', 'new ExoPlayer.Builder(', 'player.prepare(']:
+              assert bad not in vlc, bad
+          vlc = once(vlc, 'wasPlayingAtStop=player.isPlaying();persist(completed);player.pause();', 'wasPlayingAtStop=player.getPlayWhenReady();persist(completed);player.pause();')
+          (java/'VlcPlayerActivity.java').write_text(vlc, encoding='utf-8')
+          
+          (java/'PlaybackEngineChoice.java').write_text('''package com.example.einthusantv;
+          
+          import android.app.Activity;
+          import android.app.AlertDialog;
+          
+          final class PlaybackEngineChoice {
+              private static final String[] MODES={"vlc","exo","software"};
+              interface Selection { void select(String mode); }
+              static String current(Activity a){
+                  String fallback=a.getIntent().getBooleanExtra("touch_mode",false)?"exo":"vlc";
+                  String mode=a.getSharedPreferences("elil_playback",Activity.MODE_PRIVATE)
+                      .getString("playback_engine",fallback);
+                  for(String m:MODES)if(m.equals(mode))return m;
+                  return fallback;
+              }
+              static void save(Activity a,String mode){
+                  a.getSharedPreferences("elil_playback",Activity.MODE_PRIVATE).edit().putString("playback_engine",mode).apply();
+              }
+              static void show(Activity a,Selection selection){
+                  String[] labels={"VLC (automatic hardware acceleration)","ExoPlayer (original)","VLC (software decoding)"};
+                  int chosen=0;String current=current(a);
+                  for(int i=0;i<MODES.length;i++)if(MODES[i].equals(current))chosen=i;
+                  new AlertDialog.Builder(a).setTitle("Playback engine")
+                      .setSingleChoiceItems(labels,chosen,(d,w)->{d.dismiss();selection.select(MODES[w]);})
+                      .setNegativeButton("Cancel",null).show();
+              }
+          }
+          ''',encoding='utf-8')
+          
+          (java/'VlcBackend.java').write_text('''package com.example.einthusantv;
+          
+          import android.content.Context;
+          import android.net.Uri;
+          import android.os.Handler;
+          import android.os.Looper;
+          import androidx.media3.common.C;
+          import androidx.media3.common.Player;
+          import androidx.media3.common.PlaybackParameters;
+          import org.videolan.libvlc.LibVLC;
+          import org.videolan.libvlc.Media;
+          import org.videolan.libvlc.MediaPlayer;
+          import org.videolan.libvlc.util.VLCVideoLayout;
+          import java.util.ArrayList;
+          import java.util.Map;
+          
+          /** A single native VLC player. All state and callbacks are owned by the main thread. */
+          final class VlcBackend {
+              interface Observer { void onEvent(VlcBackend backend,int event); }
+              private final Handler main=new Handler(Looper.getMainLooper());
+              private final boolean software;
+              private LibVLC lib;
+              private MediaPlayer mp;
+              private boolean released=false,wanted=false,started=false;
+              private int state=Player.STATE_IDLE;
+              private long pendingSeek=-1,lastTime=0,lastLength=0;
+              private long seekDeadline=0,seekHoldUntil=0,seekTarget=0;
+              private float volume=1f;
+              VlcBackend(Context context,VLCVideoLayout layout,boolean software,Observer observer){
+                  this.software=software;
+                  try{
+                      lib=new LibVLC(context,new ArrayList<String>());
+                      mp=new MediaPlayer(lib);
+                      mp.attachViews(layout,null,true,false);
+                      mp.setEventListener(e->{
+                          final int type=e.type;
+                          final float buffering=type==MediaPlayer.Event.Buffering?e.getBuffering():100f;
+                          main.post(()->{
+                              if(released)return;
+                              switch(type){
+                                  case MediaPlayer.Event.Opening:state=Player.STATE_BUFFERING;break;
+                                  case MediaPlayer.Event.Buffering:
+                                      if(state!=Player.STATE_ENDED)state=buffering<99.9f?Player.STATE_BUFFERING:Player.STATE_READY;break;
+                                  case MediaPlayer.Event.Playing:
+                                      state=Player.STATE_READY;started=true;
+                                      if(pendingSeek>=0&&seekDeadline==0)seekDeadline=android.os.SystemClock.uptimeMillis()+10000L;
+                                      applyPendingSeek();
+                                      if(!wanted)mp.pause();break;
+                                  case MediaPlayer.Event.SeekableChanged:applyPendingSeek();break;
+                                  case MediaPlayer.Event.TimeChanged:applyPendingSeek();break;
+                                  case MediaPlayer.Event.Paused:state=Player.STATE_READY;break;
+                                  case MediaPlayer.Event.EndReached:
+                                      state=Player.STATE_ENDED;wanted=false;break;
+                                  case MediaPlayer.Event.EncounteredError:
+                                      state=Player.STATE_IDLE;wanted=false;break;
+                                  case MediaPlayer.Event.Stopped:
+                                      if(state!=Player.STATE_ENDED)state=Player.STATE_IDLE;break;
+                                  default:break;
+                              }
+                              getDuration();getCurrentPosition();
+                              observer.onEvent(this,type);
+                          });
+                      });
+                  }catch(RuntimeException|LinkageError e){release();throw e;}
+              }
+              void open(String url,Map<String,String> headers,long start,boolean resume){
+                  Uri uri=Uri.parse(url);
+                  if(!"https".equalsIgnoreCase(uri.getScheme())||uri.getHost()==null||uri.getUserInfo()!=null)
+                      throw new IllegalArgumentException("Invalid HTTPS media URI");
+                  pendingSeek=start>0?start:-1;lastTime=Math.max(0,start);lastLength=0;seekDeadline=0;seekHoldUntil=0;
+                  wanted=resume;started=false;state=Player.STATE_BUFFERING;
+                  Media media=new Media(lib,uri);
+                  try{
+                      // Leave automatic mode unforced, like external VLC's default behavior.
+                      if(software)media.setHWDecoderEnabled(false,false);
+                      // Only non-credential playback headers. The successful external VLC test
+                      // used the URL alone. If a stream needs cookies, use ExoPlayer instead.
+                      for(Map.Entry<String,String> header:headers.entrySet()){
+                          String name=header.getKey(),value=header.getValue();
+                          if(name==null||value==null||value.indexOf('\\r')>=0||value.indexOf('\\n')>=0)continue;
+                          if("Referer".equalsIgnoreCase(name))media.addOption(":http-referrer="+value);
+                          if("User-Agent".equalsIgnoreCase(name))media.addOption(":http-user-agent="+value);
+                      }
+                      mp.setMedia(media);
+                  }finally{media.release();}
+                  // VLC needs to begin opening a stream before it can seek or pause.
+                  mp.play();
+              }
+              private void applyPendingSeek(){
+                  if(!started||pendingSeek<0)return;
+                  long now=android.os.SystemClock.uptimeMillis();
+                  if(seekDeadline>0&&now>seekDeadline){pendingSeek=-1;return;}
+                  if(!mp.isSeekable())return;
+                  long at=pendingSeek;
+                  if(nativeSeek(at)){pendingSeek=-1;lastTime=at;seekTarget=at;seekHoldUntil=now+2000L;}
+              }
+              private boolean nativeSeek(long at){
+                  // libVLC Android versions expose either setTime(long) or setTime(long,boolean).
+                  try{
+                      Object result;
+                      try{result=MediaPlayer.class.getMethod("setTime",long.class,boolean.class).invoke(mp,at,false);}
+                      catch(NoSuchMethodException missing){result=MediaPlayer.class.getMethod("setTime",long.class).invoke(mp,at);}
+                      return !(result instanceof Number)||((Number)result).longValue()>=0;
+                  }catch(ReflectiveOperationException|RuntimeException e){
+                      long duration=getDuration();
+                      if(duration>0){
+                          float fraction=Math.max(0f,Math.min(1f,at/(float)duration));
+                          try{
+                              try{MediaPlayer.class.getMethod("setPosition",float.class,boolean.class).invoke(mp,fraction,false);}
+                              catch(NoSuchMethodException missing){MediaPlayer.class.getMethod("setPosition",float.class).invoke(mp,fraction);}
+                              return true;
+                          }catch(ReflectiveOperationException|RuntimeException ignored){}
+                      }
+                      return false;
+                  }
+              }
+              long getCurrentPosition(){
+                  if(released)return lastTime;
+                  if(pendingSeek>=0)return pendingSeek;
+                  long t=mp.getTime();
+                  if(android.os.SystemClock.uptimeMillis()<seekHoldUntil&&Math.abs(t-seekTarget)>3000L)return seekTarget;
+                  if(t>=0&&state!=Player.STATE_ENDED)lastTime=t;
+                  return state==Player.STATE_ENDED&&lastLength>0?lastLength:lastTime;
+              }
+              long getDuration(){
+                  if(!released){long t=mp.getLength();if(t>0)lastLength=t;}
+                  return lastLength>0?lastLength:C.TIME_UNSET;
+              }
+              int getPlaybackState(){return state;}
+              boolean getPlayWhenReady(){return wanted;}
+              boolean isPlaying(){return !released&&wanted&&state==Player.STATE_READY&&mp.isPlaying();}
+              void play(){if(!released){wanted=true;mp.play();}}
+              void pause(){if(!released){wanted=false;mp.pause();}}
+              void seekTo(long at){if(!released){pendingSeek=Math.max(0L,at);seekDeadline=android.os.SystemClock.uptimeMillis()+10000L;applyPendingSeek();}}
+              float getVolume(){return volume;}
+              void setVolume(float v){volume=Math.max(0f,Math.min(1f,v));if(!released)mp.setVolume(Math.round(volume*100f));}
+              void setPlaybackParameters(PlaybackParameters p){if(!released)mp.setRate(p.speed);}
+              void setPictureScale(boolean zoom){if(!released)mp.setVideoScale(zoom?MediaPlayer.ScaleType.SURFACE_FIT_SCREEN:MediaPlayer.ScaleType.SURFACE_BEST_FIT);}
+              void release(){
+                  if(released)return;
+                  released=true;wanted=false;main.removeCallbacksAndMessages(null);
+                  if(mp!=null){
+                      try{mp.setEventListener(null);}catch(RuntimeException ignored){}
+                      try{mp.stop();}catch(RuntimeException ignored){}
+                      try{mp.detachViews();}catch(RuntimeException ignored){}
+                      try{mp.release();}catch(RuntimeException ignored){}
+                      mp=null;
+                  }
+                  if(lib!=null){try{lib.release();}catch(RuntimeException ignored){}lib=null;}
+              }
+          }
+          ''',encoding='utf-8')
+          # Local source license reference for the added third-party dependency.
+          assets=root/'app/src/main/assets';assets.mkdir(parents=True,exist_ok=True)
+          (assets/'libvlc-notice.txt').write_text('LibVLC for Android, org.videolan.android:libvlc-all:3.6.5. Copyright VideoLAN and contributors. Distributed under applicable LGPL/GPL and third-party component licenses. Upstream source: https://code.videolan.org/videolan/vlc-android and https://code.videolan.org/videolan/vlc . See dependency licenses and corresponding source before redistributing.\n',encoding='utf-8')
+          print('PASS: v1.1.4 source generated; ExoPlayer retained and embedded VLC added')
+          # v1.1.5: keep the v1.1.4 player code intact; only packaging, downloads and initial quality policy change.
+          gradle = root/'app/build.gradle'
+          s = gradle.read_text(encoding='utf-8')
+          s = once(s, 'versionCode 30', 'versionCode 31')
+          s = once(s, "versionName '1.1.4'", "versionName '1.1.5'")
+          s = once(s, '        targetSdk 28', "        targetSdk 28\n        ndk { abiFilters 'armeabi-v7a', 'arm64-v8a' }")
+          gradle.write_text(s,encoding='utf-8')
+          manifest=root/'app/src/main/AndroidManifest.xml'
+          s=manifest.read_text(encoding='utf-8')
+          if 'android.permission.ACCESS_NETWORK_STATE' not in s:
+              s=once(s,'    <uses-permission android:name="android.permission.INTERNET" />','    <uses-permission android:name="android.permission.INTERNET" />\n    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />')
+          manifest.write_text(s,encoding='utf-8')
+          p=java/'OfflineLibrary.java'
+          s=p.read_text(encoding='utf-8')
+          s=once(s,'    private final DownloadManager manager;', '''    private final DownloadManager manager;
+              // Shared segment workers; DownloadManager still permits only one film at a time.
+              private final java.util.concurrent.ExecutorService segmentWorkers =
+                  java.util.concurrent.Executors.newFixedThreadPool(4);''')
+          s=once(s,'new DefaultDownloaderFactory(factory,Runnable::run)','new DefaultDownloaderFactory(factory,segmentWorkers)')
+          s=once(s,'        manager.setMaxParallelDownloads(1);','        manager.setMaxParallelDownloads(1);\n        applyNetworkPolicy();')
+          s=once(s,'    DownloadManager manager(){return manager;}','''    DownloadManager manager(){return manager;}
+              void applyNetworkPolicy(){
+                  int flags=ConnectionMode.unmeteredOnly(app)?
+                      androidx.media3.exoplayer.scheduler.Requirements.NETWORK_UNMETERED:
+                      androidx.media3.exoplayer.scheduler.Requirements.NETWORK;
+                  manager.setRequirements(new androidx.media3.exoplayer.scheduler.Requirements(flags));
+              }
+              void pause(String id){
+                  DownloadService.sendSetStopReason(app,OfflineDownloadService.class,id,1,true);
+              }
+              void resume(String id){
+                  DownloadService.sendSetStopReason(app,OfflineDownloadService.class,id,0,true);
+              }
+              void retry(Download d){
+                  DownloadService.sendAddDownload(app,OfflineDownloadService.class,d.request,true);
+              }
+              List<Download> live(){
+                  java.util.LinkedHashMap<String,Download> merged=new java.util.LinkedHashMap<>();
+                  for(Download d:all())merged.put(d.request.id,d);
+                  // Live progress is held in memory; the persistent index is not updated every second.
+                  for(Download d:manager.getCurrentDownloads())merged.put(d.request.id,d);
+                  List<Download> out=new ArrayList<>(merged.values());
+                  out.sort(Comparator.comparingLong((Download d)->d.startTimeMs).reversed());
+                  return out;
+              }''')
+          s=once(s,'Failed · retry by deleting and downloading again','Failed · Retry to continue')
+          p.write_text(s,encoding='utf-8')
+          (java/'ConnectionMode.java').write_text(r'''package com.example.einthusantv;
+          import android.app.Activity;
+          import android.app.AlertDialog;
+          import android.content.Context;
+          import android.content.SharedPreferences;
+          import android.net.ConnectivityManager;
+          import android.widget.Toast;
+          
+          final class ConnectionMode {
+              private static SharedPreferences prefs(Context c){return c.getSharedPreferences("elil_connection",Context.MODE_PRIVATE);}
+              static boolean mobile(Context c){
+                  String mode=prefs(c).getString("mode","auto");
+                  if("mobile".equals(mode))return true;
+                  if("home".equals(mode))return false;
+                  try{
+                      ConnectivityManager cm=(ConnectivityManager)c.getSystemService(Context.CONNECTIVITY_SERVICE);
+                      return cm!=null&&cm.isActiveNetworkMetered();
+                  }catch(Exception e){return false;}
+              }
+              static boolean bestDownload(Context c){return !mobile(c)&&prefs(c).getBoolean("best_download",false);}
+              static boolean unmeteredOnly(Context c){return prefs(c).getBoolean("unmetered_only",false);}
+              static void show(Activity a){
+                  String mode=prefs(a).getString("mode","auto");
+                  String[] names={"Automatic (detect metered connection)","Home / Wi-Fi","Mobile data / phone hotspot"};
+                  int selected="mobile".equals(mode)?2:"home".equals(mode)?1:0;
+                  new AlertDialog.Builder(a).setTitle("Connection mode")
+                      .setSingleChoiceItems(names,selected,(d,i)->{
+                          prefs(a).edit().putString("mode",new String[]{"auto","home","mobile"}[i]).apply();
+                          d.dismiss();Toast.makeText(a,i==2?"New streams use Standard quality when available":"Connection mode saved",Toast.LENGTH_SHORT).show();
+                      }).setNeutralButton("Download settings",(d,w)->downloadSettings(a))
+                      .setNegativeButton("Close",null).show();
+              }
+              static void downloadSettings(Activity a){
+                  SharedPreferences p=prefs(a);
+                  String[] names={"Unmetered networks only (Wi-Fi may be metered)","Best available download quality (home mode only)"};
+                  boolean[] choices={unmeteredOnly(a),p.getBoolean("best_download",false)};
+                  new AlertDialog.Builder(a).setTitle("Download settings")
+                      .setMultiChoiceItems(names,choices,(d,i,on)->choices[i]=on)
+                      .setPositiveButton("Save",(d,w)->{
+                          p.edit().putBoolean("unmetered_only",choices[0]).putBoolean("best_download",choices[1]).apply();
+                          OfflineLibrary.get(a).applyNetworkPolicy();
+                      }).setNegativeButton("Cancel",null).show();
+              }
+          }
+          ''',encoding='utf-8')
+          (java/'DownloadPanel.java').write_text(r'''package com.example.einthusantv;
+          
+          import android.app.Activity;
+          import android.app.AlertDialog;
+          import android.content.res.ColorStateList;
+          import android.graphics.drawable.GradientDrawable;
+          import android.os.Handler;
+          import android.os.Looper;
+          import android.os.SystemClock;
+          import android.view.View;
+          import android.widget.LinearLayout;
+          import android.widget.ProgressBar;
+          import android.widget.TextView;
+          import android.widget.Toast;
+          import androidx.media3.exoplayer.offline.Download;
+          import java.util.LinkedHashMap;
+          import java.util.HashSet;
+          import java.util.Locale;
+          import java.util.Set;
+          
+          /** Updates existing rows in place so the remote focus is not reset each second. */
+          @androidx.media3.common.util.UnstableApi
+          final class DownloadPanel extends LinearLayout {
+              interface Play {void open(Download d);}
+              private final Activity host;
+              private final Play play;
+              private final OfflineLibrary lib;
+              private final Handler timer=new Handler(Looper.getMainLooper());
+              private final LinkedHashMap<String,Item> items=new LinkedHashMap<>();
+              private final TextView empty;
+              private final Runnable poll=new Runnable(){public void run(){
+                  if(!isAttachedToWindow()||host.isFinishing()||host.isDestroyed())return;
+                  if(getWindowVisibility()==View.VISIBLE)refresh();
+                  timer.postDelayed(this,1000);
+              }};
+              DownloadPanel(Activity host,Play play){
+                  super(host);this.host=host;this.play=play;lib=OfflineLibrary.get(host);
+                  setOrientation(VERTICAL);
+                  TextView settings=button("Download settings",()->ConnectionMode.downloadSettings(host));
+                  addView(settings,new LayoutParams(-2,dp(42)));
+                  empty=label("No downloads yet. Open a film and choose Download.",15,0xffa6b3c5);
+                  addView(empty,new LayoutParams(-1,dp(48)));
+              }
+              private int dp(float n){return Math.round(n*getResources().getDisplayMetrics().density);}
+              private TextView label(String s,int sp,int color){TextView t=new TextView(host);t.setText(s);t.setTextColor(color);t.setTextSize(sp);t.setGravity(android.view.Gravity.CENTER_VERTICAL);return t;}
+              private GradientDrawable bg(int c){GradientDrawable d=new GradientDrawable();d.setColor(c);d.setCornerRadius(dp(8));return d;}
+              private TextView button(String s,Runnable action){
+                  TextView b=label(s,14,0xfff8f9fb);b.setPadding(dp(13),0,dp(13),0);b.setFocusable(true);b.setClickable(true);b.setBackground(bg(0xff304052));
+                  b.setOnFocusChangeListener((v,f)->{b.setBackground(bg(f?0xfff0c47f:0xff304052));b.setTextColor(f?0xff101722:0xfff8f9fb);});
+                  b.setOnClickListener(v->{try{action.run();}catch(Exception e){Toast.makeText(host,"Download action unavailable",Toast.LENGTH_SHORT).show();}});return b;
+              }
+              @Override protected void onAttachedToWindow(){super.onAttachedToWindow();timer.removeCallbacks(poll);timer.post(poll);}
+              @Override protected void onDetachedFromWindow(){timer.removeCallbacks(poll);super.onDetachedFromWindow();}
+              private void refresh(){
+                  Set<String> seen=new HashSet<>();
+                  for(Download d:lib.live()){
+                      Film film=OfflineLibrary.film(d);if(film==null)continue;
+                      String id=d.request.id;seen.add(id);Item row=items.get(id);
+                      if(row==null){row=new Item(film);items.put(id,row);addView(row,new LayoutParams(-1,-2));}
+                      row.update(d);
+                  }
+                  for(String id:new java.util.ArrayList<>(items.keySet()))if(!seen.contains(id)){removeView(items.remove(id));}
+                  empty.setVisibility(items.isEmpty()?VISIBLE:GONE);
+              }
+              private static String amount(long bytes){return bytes>=1073741824L?String.format(Locale.UK,"%.2f GB",bytes/1073741824.0):String.format(Locale.UK,"%.0f MB",bytes/1048576.0);}
+              private static String eta(double seconds){long s=(long)Math.ceil(seconds);return s>=3600?(s/3600)+"h "+(s%3600/60)+"m":(s/60)+"m "+(s%60)+"s";}
+              private final class Item extends LinearLayout {
+                  final Film film;final TextView info,primary;final ProgressBar bar;
+                  Download current;long previousBytes=-1,previousAt;double speed=0;
+                  Item(Film film){
+                      super(DownloadPanel.this.host);this.film=film;setOrientation(VERTICAL);setPadding(dp(12),dp(8),dp(12),dp(10));setBackground(bg(0xff202c3c));
+                      TextView title=label(film.title,16,0xfff8f9fb);addView(title,new LayoutParams(-1,dp(30)));
+                      info=label("Preparing download",13,0xffc3cdd8);addView(info,new LayoutParams(-1,dp(32)));
+                      bar=new ProgressBar(host,null,android.R.attr.progressBarStyleHorizontal);bar.setMax(1000);bar.setProgressTintList(ColorStateList.valueOf(0xfff0c47f));bar.setIndeterminateTintList(ColorStateList.valueOf(0xfff0c47f));addView(bar,new LayoutParams(-1,dp(10)));
+                      LinearLayout actions=new LinearLayout(host);LayoutParams ap=new LayoutParams(-1,dp(42));ap.topMargin=dp(6);addView(actions,ap);
+                      primary=button("Pause",()->act());actions.addView(primary,new LayoutParams(-2,-1));
+                      TextView del=button("Delete",()->new AlertDialog.Builder(host).setTitle("Delete "+film.title+"?").setMessage("Remove offline media? Watch history and My List remain.")
+                          .setPositiveButton("Delete",(d,w)->{if(current!=null)lib.delete(current.request.id);}).setNegativeButton("Cancel",null).show());
+                      LayoutParams dp2=new LayoutParams(-2,-1);dp2.leftMargin=dp(8);actions.addView(del,dp2);
+                  }
+                  void act(){if(current==null)return;switch(current.state){
+                      case Download.STATE_COMPLETED:play.open(current);break;
+                      case Download.STATE_STOPPED:lib.resume(current.request.id);break;
+                      case Download.STATE_FAILED:lib.retry(current);break;
+                      case Download.STATE_DOWNLOADING:case Download.STATE_QUEUED:lib.pause(current.request.id);break;
+                      default:break;
+                  }}
+                  void update(Download d){
+                      current=d;long bytes=Math.max(0,d.getBytesDownloaded()),now=SystemClock.elapsedRealtime();
+                      boolean active=d.state==Download.STATE_DOWNLOADING;
+                      if(active&&previousBytes>=0&&bytes>=previousBytes&&now>previousAt){
+                          double sample=(bytes-previousBytes)*1000.0/(now-previousAt);speed=sample==0?speed*0.6:(speed==0?sample:0.65*speed+0.35*sample);
+                      }else speed=0;
+                      previousBytes=bytes;previousAt=now;
+                      float pct=d.getPercentDownloaded();boolean complete=d.state==Download.STATE_COMPLETED;
+                      bar.setVisibility(complete?GONE:VISIBLE);bar.setIndeterminate(active&&pct<0);
+                      if(!bar.isIndeterminate())bar.setProgress(pct<0?0:Math.max(0,Math.min(1000,Math.round(pct*10))));
+                      String text=OfflineLibrary.status(d);
+                      if(active&&speed>=1024){text+=String.format(Locale.UK," · %.2f MB/s",speed/1048576.0);
+                          if(d.contentLength>bytes&&speed>0)text+=" · "+eta((d.contentLength-bytes)/speed)+" left";
+                      }
+                      if(active&&d.contentLength>0)text+=" / "+amount(d.contentLength);
+                      info.setText(text);
+                      String action=complete?"Watch offline":d.state==Download.STATE_STOPPED?"Resume":d.state==Download.STATE_FAILED?"Retry":"Pause";
+                      primary.setText(action);boolean enabled=complete||d.state==Download.STATE_STOPPED||d.state==Download.STATE_FAILED||d.state==Download.STATE_QUEUED||active;
+                      primary.setEnabled(enabled);primary.setFocusable(enabled);
+                  }
+              }
+          }
+          ''',encoding='utf-8')
+          p=java/'MainActivity.java';s=p.read_text(encoding='utf-8')
+          s=between(s,'        page.addView(action("↻  Refresh downloads",this::downloadsPage,false)', '\n    private void chooseDefaultQuality(){', '''        page.addView(new DownloadPanel(this,this::watchOffline),size(-1,-2,0,0));
+              }
+          ''')
+          s=once(s,'boolean ultra=source.isSignedIn()&&"uhd".equals(film.quality);','boolean ultra=ConnectionMode.bestDownload(this)&&source.isSignedIn()&&"uhd".equals(film.quality);')
+          s=once(s,'final boolean requestUltra=eligible && (auto || "ultra".equals(preference));','final boolean requestUltra=!ConnectionMode.mobile(this)&&eligible && (auto || "ultra".equals(preference));')
+          s=once(s,'        settingsItem(list,"▣","Display Mode"','        settingsItem(list,"◎","Connection Mode","Auto, home Wi-Fi or mobile hotspot",()->ConnectionMode.show(this));\n        settingsItem(list,"▣","Display Mode"')
+          p.write_text(s,encoding='utf-8')
+          p=java/'TouchHomeActivity.java';s=p.read_text(encoding='utf-8')
+          s=between(s,'    private void showDownloads(boolean reset){','    private void profiles(){','''    private void showDownloads(boolean reset){
+                  if(!reset&&!"Downloads".equals(section))return;
+                  begin("Downloads");onDownloads=true;
+                  heading("My Downloads");
+                  message("Completed films play without internet · Files are kept inside the app");
+                  content.addView(new DownloadPanel(this,download->{
+                      Intent offline=OfflineLibrary.get(this).playbackIntent(this,download,viewing);
+                      offline.putExtra("touch_mode",true);returningFromPlayer=true;startActivity(offline);
+                  }),size(-1,-2));
+              }
+          ''')
+          s=once(s,'boolean ultra=source.isSignedIn()&&"uhd".equals(film.quality);','boolean ultra=ConnectionMode.bestDownload(this)&&source.isSignedIn()&&"uhd".equals(film.quality);')
+          s=once(s,'boolean ultra=source.isSignedIn()&&"uhd".equals(film.quality) &&','boolean ultra=!ConnectionMode.mobile(this)&&source.isSignedIn()&&"uhd".equals(film.quality) &&')
+          s=once(s,'"Switch to TV mode","Language","App updates","Profile"','"Switch to TV mode","Language","App updates","Profile","Connection mode"')
+          s=once(s,'else if(i==4)startActivity(new Intent(this,UpdateActivity.class));\n                else profiles();','else if(i==4)startActivity(new Intent(this,UpdateActivity.class));\n                else if(i==6)ConnectionMode.show(this);\n                else profiles();')
+          p.write_text(s,encoding='utf-8')
+          p=java/'UpdateActivity.java';s=p.read_text(encoding='utf-8')
+          s=once(s,'                temp=new File(dir,"incoming.apk");','''                temp=new File(dir,"incoming.apk");
+                          if(temp.exists()&&!temp.delete())throw new Exception("Could not clear previous partial update");
+                          File old=new File(dir,"Elil-TV.apk");
+                          if(old.exists()&&!old.delete())throw new Exception("Could not clear previous update");
+                          long free=new android.os.StatFs(dir.getAbsolutePath()).getAvailableBytes();
+                          if(free<latest.size*2L+100L*1024L*1024L)
+                              throw new Exception("Not enough free storage for download and installation. Free space and try again");''')
+          p.write_text(s,encoding='utf-8')
+          # Cache cleanup on first launch of each installed version, never touch offline files.
+          p=java/'SplashActivity.java';s=p.read_text(encoding='utf-8')
+          anchor='super.onCreate('
+          assert s.count(anchor)==1
+          start=s.index(';',s.index(anchor))+1
+          s=s[:start]+'''
+                  android.content.SharedPreferences updateState=getSharedPreferences("elil_update_cleanup",MODE_PRIVATE);
+                  if(updateState.getInt("version",0)!=BuildConfig.VERSION_CODE){
+                      java.io.File updateDir=new java.io.File(getCacheDir(),"updates");
+                      new java.io.File(updateDir,"incoming.apk").delete();
+                      new java.io.File(updateDir,"Elil-TV.apk").delete();
+                      updateState.edit().putInt("version",BuildConfig.VERSION_CODE).apply();
+                  }
+          '''+s[start:]
+          p.write_text(s,encoding='utf-8')
+          print('PASS: v1.1.5 ARM-only packaging, live downloads and connection mode prepared')
+          # v1.1.7 UI only. Retain the complete v1.1.5 player/download/updater transforms.
+          p=java/'MainActivity.java';s=p.read_text(encoding='utf-8')
+          s=once(s,'    private final ArrayList<RailState> homeRows=new ArrayList<>();','''    private final ArrayList<RailState> homeRows=new ArrayList<>();
+              private final java.util.ArrayDeque<Film> detailTrail=new java.util.ArrayDeque<>();
+              private TextView heroSave;''')
+          s=once(s,'        boolean loading,personal;','        boolean loading,personal,landscape;')
+          s=once(s,'''        final ProgressBar bar;
+                  PosterProgress(Film film, ProgressBar bar){this.film=film;this.bar=bar;}''','''        final ProgressBar bar;
+                  final TextView remaining;
+                  PosterProgress(Film film, ProgressBar bar){this(film,bar,null);}
+                  PosterProgress(Film film, ProgressBar bar,TextView remaining){
+                      this.film=film;this.bar=bar;this.remaining=remaining;
+                  }''')
+          s=once(s,'            if(seen)pp.bar.setProgress(entry.percent());','''            if(seen)pp.bar.setProgress(entry.percent());
+                      if(pp.remaining!=null)pp.remaining.setText(remainingLabel(entry));''')
+          s=between(s,'    /** Poster occupies the right side of the hero,','    private void changeHero(int delta){',r'''    /** Full-width art, with a safe portrait treatment when no wide image exists. */
+              private ImageView artBackdrop(FrameLayout host,Film film,int height){
+                  host.setBackgroundColor(BG);
+                  CinemaArtwork art=new CinemaArtwork(this,true);
+                  host.addView(art,new FrameLayout.LayoutParams(-1,-1));
+                  if(film!=null)loadCinema(art,film);
+                  return art;
+              }
+              private void loadCinema(ImageView art,Film film){
+                  art.animate().cancel();art.setAlpha(1f);
+                  if(art instanceof CinemaArtwork)((CinemaArtwork)art).setFilmTitle(film.title);
+                  boolean mobile=ConnectionMode.mobile(this);
+                  boolean hero=art instanceof CinemaArtwork&&((CinemaArtwork)art).isHero();
+                  String poster=film.poster;
+                  images.load(this,art,poster);
+                  String wide=mobile?"":source.landscapeFor(film);
+                  if(!TextUtils.isEmpty(wide)&&!wide.equals(poster))
+                      images.loadUpgrade(this,art,wide,true);
+                  else if(hero&&!mobile){String better=source.highResFor(film);
+                      if(!TextUtils.isEmpty(better)&&!better.equals(poster))images.loadUpgrade(this,art,better,false);
+                  }
+              }
+              private int cinematicHeight(){
+                  float density=getResources().getDisplayMetrics().density;
+                  int height=(int)(getResources().getDisplayMetrics().heightPixels/density);
+                  return Math.max(278,Math.min(332,Math.round(height*.56f)));
+              }
+              private static String remainingLabel(ViewingStore.Entry entry){
+                  if(entry==null||entry.durationMs<=0)return "Resume";
+                  long minutes=(entry.remainingMs()+59999L)/60000L;
+                  if(minutes>=60)return (minutes/60)+"h "+(minutes%60)+"m left";
+                  return Math.max(1,minutes)+"m left";
+              }
+              private int landscapeWidth(){return Math.max(134,(int)((screenWidthDp()-95)/5f));}
+              private int landscapeHeight(){return Math.round(landscapeWidth()*9f/16f);}
+              private int rowCardHeight(RailState state){return state.landscape?landscapeHeight()+37:railHeight();}
+              private View continueCard(Film film){
+                  LinearLayout tile=column();tile.setFocusable(true);tile.setClickable(true);
+                  tile.setClipChildren(false);tile.setClipToPadding(false);
+                  tile.setPadding(dp(5),dp(6),dp(5),0);
+                  tile.setLayoutParams(size(landscapeWidth(),landscapeHeight()+37,8,0));
+                  FrameLayout frame=new FrameLayout(this);frame.setBackground(bg(SURFACE,8));
+                  frame.setClipToOutline(true);tile.addView(frame,size(-1,landscapeHeight(),0,3));
+                  CinemaArtwork art=new CinemaArtwork(this,false);
+                  frame.addView(art,new FrameLayout.LayoutParams(-1,-1));loadCinema(art,film);
+                  View fade=new View(this);fade.setBackground(new GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,
+                      new int[]{0x0007090e,0x0007090e,0xe607090e}));
+                  frame.addView(fade,new FrameLayout.LayoutParams(-1,-1));
+                  ViewingStore.Entry entry=viewing.entry(film);
+                  TextView remaining=text(remainingLabel(entry),10,WHITE,true);remaining.setGravity(Gravity.RIGHT|Gravity.CENTER_VERTICAL);
+                  remaining.setPadding(dp(6),0,dp(8),0);
+                  FrameLayout.LayoutParams rp=new FrameLayout.LayoutParams(-1,dp(20),Gravity.BOTTOM);rp.bottomMargin=dp(6);
+                  frame.addView(remaining,rp);
+                  ProgressBar bar=new ProgressBar(this,null,android.R.attr.progressBarStyleHorizontal);bar.setMax(100);
+                  bar.setProgressTintList(ColorStateList.valueOf(GOLD));bar.setProgressBackgroundTintList(ColorStateList.valueOf(0xff566273));
+                  if(entry!=null&&entry.durationMs>0)bar.setProgress(entry.percent());else bar.setVisibility(View.GONE);
+                  FrameLayout.LayoutParams bp=new FrameLayout.LayoutParams(-1,dp(3),Gravity.BOTTOM);
+                  bp.setMargins(dp(7),0,dp(7),dp(4));frame.addView(bar,bp);
+                  tile.setTag(new PosterProgress(film,bar,remaining));
+                  TextView label=text(film.title,11,WHITE,false);label.setSingleLine(true);label.setEllipsize(TextUtils.TruncateAt.END);
+                  tile.addView(label,size(-1,22,0,0));
+                  tile.setOnFocusChangeListener((v,focused)->{
+                      frame.setBackground(outlined(focused?0xff222c39:SURFACE,8,focused?GOLD:SURFACE));
+                      frame.setPadding(focused?dp(2):0,focused?dp(2):0,focused?dp(2):0,focused?dp(2):0);
+                      frame.animate().cancel();frame.animate().scaleX(focused?1.035f:1f).scaleY(focused?1.035f:1f)
+                          .setDuration(180).setInterpolator(new DecelerateInterpolator()).start();
+                      tile.setElevation(focused?dp(8):0);
+                  });
+                  tile.setOnClickListener(v->play(film,false,true));
+                  tile.setOnLongClickListener(v->{quickMenu(film);return true;});
+                  return tile;
+              }
+              /** Keep every focus target inside the non-overlaid rail viewport. */
+              private void keepRailVisible(HorizontalScrollView rail,LinearLayout items,View card){
+                  rail.post(()->{
+                      if(!card.hasFocus()||!card.isAttachedToWindow()||card.getParent()!=items)return;
+                      if(items.indexOfChild(card)==0){rail.scrollTo(0,0);return;}
+                      int x=rail.getScrollX(),margin=dp(8),left=card.getLeft()-margin,right=card.getRight()+margin;
+                      if(left<x)rail.scrollTo(Math.max(0,left),0);
+                      else if(right>x+rail.getWidth())rail.scrollTo(right-rail.getWidth(),0);
+                  });
+              }
+              private void protectRailCard(HorizontalScrollView rail,LinearLayout items,View card){
+                  View.OnFocusChangeListener old=card.getOnFocusChangeListener();
+                  card.setOnFocusChangeListener((v,focused)->{
+                      if(old!=null)old.onFocusChange(v,focused);
+                      if(focused)keepRailVisible(rail,items,v);
+                  });
+              }
+          ''')
+          s=once(s,'''            heroArt.animate().cancel();
+                      heroArt.setAlpha(.92f);
+                      // PosterLoader owns the asynchronous fade and discards stale loads.
+                      images.load(this,heroArt,film.poster);''','''            loadCinema(heroArt,film);''')
+          s=once(s,'''        page.addView(canvas,size(-1,278,0,5));
+                  heroArt=artBackdrop(canvas,film,278);''','''        int height=cinematicHeight();
+                  page.addView(canvas,size(-1,height,0,5));
+                  heroArt=artBackdrop(canvas,film,height);''')
+          s=once(s,'        heroTitle=text("Your next favourite film",27,WHITE,true);','        heroTitle=text("Your next favourite film",30,WHITE,true);')
+          s=once(s,'        controls.addView(moreInfo,size(112,39,0,0));','''        controls.addView(moreInfo,size(112,39,8,0));
+                  heroSave=action("＋ My List",()->{
+                      if(featured!=null){viewing.setSaved(featured,!viewing.isSaved(featured));
+                          heroSave.setText(viewing.isSaved(featured)?"✓ My List":"＋ My List");
+                          Toast.makeText(this,viewing.isSaved(featured)?"Added to My List":"Removed from My List",Toast.LENGTH_SHORT).show();}
+                  },false);
+                  if(screenWidthDp()>=660)controls.addView(heroSave,size(104,39,0,0));''')
+          s=once(s,'        featured=film;\n        if(heroTitle!=null)','        featured=film;\n        if(heroSave!=null)heroSave.setText(viewing.isSaved(film)?"✓ My List":"＋ My List");\n        if(heroTitle!=null)')
+          s=once(s,'for(View focus:new View[]{playButton,moreInfo})','for(View focus:new View[]{playButton,moreInfo,heroSave})')
+          s=once(s,'if(key==KeyEvent.KEYCODE_DPAD_LEFT)return focusSidebarFromContent(v);\n                // Never leave the hero','if(key==KeyEvent.KEYCODE_DPAD_LEFT && v==playButton)return focusSidebarFromContent(v);\n                // Never leave the hero')
+          s=once(s,'if(key==KeyEvent.KEYCODE_DPAD_RIGHT && v==moreInfo)return true;','if(key==KeyEvent.KEYCODE_DPAD_RIGHT && (v==heroSave||(v==moreInfo&&heroSave.getParent()==null)))return true;')
+          s=once(s,'        View card=movieCard(film,railCardWidth());\n        card.setOnKeyListener','''        View card=state.landscape?continueCard(film):movieCard(film,railCardWidth());
+                  protectRailCard(state.rail,state.items,card);
+                  card.setOnKeyListener''')
+          s=once(s,'        RailState state=new RailState();state.section=section;state.generation=gen;state.personal=personal;','''        RailState state=new RailState();state.section=section;state.generation=gen;state.personal=personal;
+                  state.landscape="Continue Watching".equals(section);''')
+          s=once(s,'''        state.rail.setClipToPadding(false);state.rail.setClipChildren(false);
+                  state.items=row();state.items.setGravity(Gravity.TOP);
+                  state.items.setClipChildren(false);
+                  state.items.setPadding(dp(62),0,dp(26),0);
+                  state.rail.addView(state.items);
+                  page.addView(state.rail,size(-1,railHeight()+5,0,7));''','''        state.rail.setClipToPadding(true);state.rail.setClipChildren(true);
+                  state.items=row();state.items.setGravity(Gravity.TOP);
+                  state.items.setClipChildren(false);state.items.setClipToPadding(false);
+                  state.items.setPadding(dp(12),dp(5),dp(26),dp(5));
+                  state.rail.addView(state.items);
+                  LinearLayout.LayoutParams railParams=size(-1,rowCardHeight(state)+12,0,7);
+                  railParams.leftMargin=dp(45);page.addView(state.rail,railParams);''')
+          s=once(s,'        tile.setPadding(dp(2),dp(2),dp(2),0);','        tile.setPadding(dp(5),dp(6),dp(5),0);')
+          s=once(s,'''            tile.animate().cancel();
+                      tile.animate().scaleX(focused?1.055f:1f).scaleY(focused?1.055f:1f)
+                          .translationY(focused?-dp(3):0).setDuration(220)''','''            frame.animate().cancel();
+                      frame.animate().scaleX(focused?1.035f:1f).scaleY(focused?1.035f:1f)
+                          .setDuration(180)''')
+          s=once(s,'''        if(!"details".equals(mode)){
+                      returnMode=mode;
+                      saveBrowseScreen();''','''        if(!"details".equals(mode)){
+                      detailTrail.clear();
+                      returnMode=mode;
+                      saveBrowseScreen();''')
+          s=once(s,'        page.addView(cinema,size(-1,282,0,10));\n        artBackdrop(cinema,film,282);','''        int height=Math.max(300,cinematicHeight());
+                  page.addView(cinema,size(-1,height,0,8));
+                  artBackdrop(cinema,film,height);''')
+          s=once(s,'&& selected==film && !drawerShown)\n                primary.requestFocus();','&& selected==film && !drawerShown && getCurrentFocus()==null)\n                primary.requestFocus();')
+          s=once(s,'''        options.addView(action("Website fallback",()->openWebsite(film.detailUrl),false),size(153,39,12,0));
+          
+              }''','''        options.addView(action("Website fallback",()->openWebsite(film.detailUrl),false),size(153,39,12,0));
+                  addDiscovery(film);
+              }
+              private void addDiscovery(Film film){
+                  LinearLayout header=row();header.setPadding(dp(38),0,dp(26),0);
+                  TextView heading=text("More in "+capitalize(film.language),18,WHITE,true);
+                  header.addView(heading,size(-1,36,0,0));page.addView(header,size(-1,38,0,0));
+                  HorizontalScrollView shelf=new HorizontalScrollView(this);shelf.setHorizontalScrollBarEnabled(false);
+                  shelf.setClipChildren(true);shelf.setClipToPadding(true);
+                  LinearLayout items=row();items.setGravity(Gravity.TOP);items.setClipChildren(false);items.setClipToPadding(false);
+                  items.setPadding(dp(8),dp(5),dp(20),dp(5));shelf.addView(items);
+                  LinearLayout.LayoutParams sp=size(-1,railHeight()+12,0,16);sp.leftMargin=dp(30);page.addView(shelf,sp);
+                  final LinearLayout detailPage=page;
+                  LinkedHashMap<String,Film> found=new LinkedHashMap<>();
+                  // Reuse already-loaded catalogue cards before making another request.
+                  for(String section:new String[]{"Popular","Recently Added","Featured","Staff Picks"}){
+                      for(RailState state:homeRows){
+                          if(!section.equals(state.section))continue;
+                          for(int i=0;i<state.items.getChildCount();i++){
+                              Object tag=state.items.getChildAt(i).getTag();
+                              if(tag instanceof PosterProgress){Film f=((PosterProgress)tag).film;
+                                  if(film.language.equals(f.language)&&!key(film).equals(key(f)))found.putIfAbsent(key(f),f);}
+                          }
+                      }
+                  }
+                  for(Film f:films)if(film.language.equals(f.language)&&!key(film).equals(key(f)))found.putIfAbsent(key(f),f);
+                  if(!found.isEmpty())fillDiscovery(shelf,items,found.values());
+                  if(found.size()>=6)return;
+                  if(found.isEmpty())items.addView(text("Loading films…",12,MUTED,false),size(180,40,0,0));
+                  io.submit(()->{
+                      List<Film> results=new ArrayList<>();
+                      try{results.addAll(source.browse(source.listingUrl(film.language,"Popular","")).films);}catch(Exception ignored){}
+                      if(results.isEmpty())try{results.addAll(source.browse(source.listingUrl(film.language,"Recently Added","")).films);}catch(Exception ignored){}
+                      final List<Film> incoming=results;
+                      runOnUiThread(()->{
+                          if(isFinishing()||!"details".equals(mode)||selected!=film||page!=detailPage)return;
+                          if(found.isEmpty())items.removeAllViews();
+                          LinkedHashMap<String,Film> extra=new LinkedHashMap<>();
+                          for(Film f:incoming)if(film.language.equals(f.language)&&!key(film).equals(key(f))&&!found.containsKey(key(f)))
+                              extra.putIfAbsent(key(f),f);
+                          fillDiscovery(shelf,items,extra.values());
+                          if(items.getChildCount()==0){header.setVisibility(View.GONE);shelf.setVisibility(View.GONE);}
+                      });
+                  });
+              }
+              private void fillDiscovery(HorizontalScrollView shelf,LinearLayout items,java.util.Collection<Film> candidates){
+                  for(Film f:candidates){
+                      if(items.getChildCount()>=12)break;
+                      View card=movieCard(f,railCardWidth());protectRailCard(shelf,items,card);
+                      card.setOnClickListener(v->{if(selected!=null)detailTrail.push(selected);details(f);});
+                      card.setOnKeyListener((v,k,event)->{
+                          if(event.getAction()!=KeyEvent.ACTION_DOWN)return false;
+                          int i=items.indexOfChild(v);
+                          if(k==KeyEvent.KEYCODE_DPAD_LEFT){if(i>0)items.getChildAt(i-1).requestFocus();return true;}
+                          if(k==KeyEvent.KEYCODE_DPAD_RIGHT){if(i+1<items.getChildCount())items.getChildAt(i+1).requestFocus();return true;}
+                          return false;
+                      });
+                      items.addView(card);
+                  }
+              }''')
+          s=once(s,'            if(restoreBrowseScreen())return;','            if(!detailTrail.isEmpty()){details(detailTrail.pop());return;}\n            if(restoreBrowseScreen())return;')
+          p.write_text(s,encoding='utf-8')
+          # Only use explicitly associated artwork; don't guess CDN URLs or invent metadata.
+          p=java/'EinthusanClient.java';s=p.read_text(encoding='utf-8')
+          s=once(s,'    private final Map<String,String> titleCache = new HashMap<>();','''    private final Map<String,String> titleCache = new HashMap<>();
+              private final Map<String,String> landscapeArt=new java.util.concurrent.ConcurrentHashMap<>();
+              private final Map<String,String> highResArt=new java.util.concurrent.ConcurrentHashMap<>();
+              String landscapeFor(Film f){String art=landscapeArt.get(f.language+":"+f.id);return art==null?"":art;}
+              String highResFor(Film f){String art=highResArt.get(f.language+":"+f.id);return art==null?f.poster:art;}''')
+          s=once(s,'    private static String imageSrc(Element img) {','''    private static String largestSrc(Element img) {
+                  // Select the largest real width declared by the provider, not a fabricated URL.
+                  String best="";int bestWidth=0;
+                  for(String attr:new String[]{"data-srcset","srcset"})for(String item:img.attr(attr).split(",")){
+                      String[] parts=item.trim().split("\\\\s+");
+                      if(parts.length!=2||!parts[1].matches("[0-9]+w"))continue;
+                      try{int w=Integer.parseInt(parts[1].substring(0,parts[1].length()-1));String u=image(parts[0]);
+                          if(w>bestWidth&&w<=3840&&!u.isEmpty()){bestWidth=w;best=u;}}
+                      catch(Exception ignored){}
+                  }
+                  return best;
+              }
+              private static String imageSrc(Element img) {''')
+          s=once(s,'            String poster=posterFrom(card,a,id);','''            String poster=posterFrom(card,a,id);
+                      // Wide artwork must be linked to this film, and the loader also verifies its dimensions.
+                      for(Element art:card.select("img")){
+                          String original=imageSrc(art);String large=largestSrc(art);
+                          if(!poster.isEmpty()&&poster.equals(original)&&!large.isEmpty()){
+                              if(highResArt.size()>600)highResArt.clear();highResArt.put(filmKey,large);
+                          }
+                          String urlArt=large.isEmpty()?original:large;
+                          if(coverScore(urlArt,id)<0)continue;
+                          String hint=(art.attr("class")+" "+art.attr("data-role")+" "+urlArt).toLowerCase(Locale.ROOT);
+                          if(!(hint.contains("backdrop")||hint.contains("landscape")||hint.contains("fanart")||hint.contains("banner")))continue;
+                          Element link=art.closest("a[href]");
+                          boolean same=link!=null&&link.attr("href").contains("/movie/watch/"+id+"/");
+                          if(!same&&!urlArt.toLowerCase(Locale.ROOT).contains(id.toLowerCase(Locale.ROOT)))continue;
+                          if(landscapeArt.size()>600)landscapeArt.clear();
+                          landscapeArt.put(filmKey,urlArt);
+                      }''')
+          p.write_text(s,encoding='utf-8')
+          p=java/'PosterLoader.java';s=p.read_text(encoding='utf-8')
+          s=once(s,'    private final LruCache<String,Bitmap> cache = new LruCache<>(48);','''    private final LruCache<String,Bitmap> cache = new LruCache<String,Bitmap>(24*1024*1024){
+                  @Override protected int sizeOf(String key,Bitmap value){return value.getByteCount();}
+              };''')
+          s=once(s,'        if (address==null || !address.startsWith("https://")) return;','''        if (address==null || !address.startsWith("https://")) {
+                      view.setTag(address==null?"":address);view.setImageDrawable(null);return;
+                  }''')
+          s=once(s,'        view.setTag(address);','''        final int maxSide=view instanceof CinemaArtwork?(((CinemaArtwork)view).isHero()?1600:800):640;
+                  final String cacheKey=address+"|"+maxSide;
+                  view.setTag(address);''')
+          s=once(s,'synchronized(cache){cached=cache.get(address);}','synchronized(cache){cached=cache.get(cacheKey);}')
+          s=once(s,'        view.setAlpha(0f);','        view.setAlpha(view instanceof CinemaArtwork?1f:0f);')
+          s=once(s,'synchronized(cache){cache.put(address,bmp);}','synchronized(cache){cache.put(cacheKey,bmp);}')
+          s=once(s,'''                if(con.getResponseCode()!=200||con.getContentLength()>4*1024*1024)return;
+                          Bitmap bmp;
+                          try(InputStream in=con.getInputStream()) {bmp=BitmapFactory.decodeStream(in);}''','''                if(con.getResponseCode()!=200)return;
+                          Bitmap bmp=readBounded(con,maxSide);''')
+          s=once(s,'    public void shutdown(){workers.shutdownNow();}','''    private static Bitmap readBounded(HttpURLConnection con,int maxSide)throws Exception{
+                  final int limit=6*1024*1024;
+                  if(con.getContentLength()>limit)return null;
+                  byte[] raw;
+                  try(InputStream in=con.getInputStream();java.io.ByteArrayOutputStream out=new java.io.ByteArrayOutputStream()){
+                      byte[] buf=new byte[16384];int n;
+                      while((n=in.read(buf))!=-1){if(out.size()+n>limit)return null;out.write(buf,0,n);}raw=out.toByteArray();
+                  }
+                  BitmapFactory.Options o=new BitmapFactory.Options();o.inJustDecodeBounds=true;
+                  BitmapFactory.decodeByteArray(raw,0,raw.length,o);
+                  if(o.outWidth<=0||o.outHeight<=0)return null;
+                  o.inSampleSize=1;while(Math.max(o.outWidth,o.outHeight)/o.inSampleSize>maxSide)o.inSampleSize*=2;
+                  o.inJustDecodeBounds=false;return BitmapFactory.decodeByteArray(raw,0,raw.length,o);
+              }
+              void loadUpgrade(Activity activity,ImageView view,String address,boolean requireWide){
+                  if(address==null||!address.startsWith("https://"))return;
+                  final Object expected=view.getTag();
+                  final int maxSide=view instanceof CinemaArtwork&&((CinemaArtwork)view).isHero()?1600:800;
+                  final String cacheKey=address+"|"+maxSide;
+                  workers.submit(()->{
+                      HttpURLConnection con=null;
+                      try{
+                          Bitmap bmp;synchronized(cache){bmp=cache.get(cacheKey);}
+                          if(bmp==null){
+                              con=(HttpURLConnection)new URL(address).openConnection();
+                              con.setConnectTimeout(7000);con.setReadTimeout(9000);con.setInstanceFollowRedirects(false);
+                              con.setRequestProperty("User-Agent",EinthusanClient.UA);con.setRequestProperty("Referer",EinthusanClient.BASE+"/");
+                              if(con.getResponseCode()!=200)return;bmp=readBounded(con,maxSide);
+                              if(bmp==null)return;synchronized(cache){cache.put(cacheKey,bmp);}
+                          }
+                          if(requireWide&&(bmp.getWidth()<480||bmp.getWidth()<bmp.getHeight()*1.35f))return;
+                          final Bitmap wide=bmp;
+                          activity.runOnUiThread(()->{
+                              if(!activity.isFinishing()&&java.util.Objects.equals(expected,view.getTag())){
+                                  view.setTag(address);view.animate().cancel();view.setImageBitmap(wide);view.setAlpha(1f);
+                              }
+                          });
+                      }catch(Exception ignored){}finally{if(con!=null)con.disconnect();}
+                  });
+              }
+              public void shutdown(){workers.shutdownNow();}''')
+          p.write_text(s,encoding='utf-8')
+          (java/'CinemaArtwork.java').write_text(r'''package com.example.einthusantv;
+          
+          import android.content.Context;
+          import android.graphics.Bitmap;
+          import android.graphics.Canvas;
+          import android.graphics.Color;
+          import android.graphics.LinearGradient;
+          import android.graphics.Paint;
+          import android.graphics.RectF;
+          import android.graphics.Shader;
+          import android.graphics.Typeface;
+          import android.graphics.drawable.BitmapDrawable;
+          import android.graphics.drawable.Drawable;
+          import android.text.TextPaint;
+          import android.text.TextUtils;
+          import android.widget.ImageView;
+          
+          /** Renders landscape art at native proportions; portrait fallback never cuts off heads. */
+          final class CinemaArtwork extends ImageView {
+              private static final int DARK=0xff07090e;
+              private final boolean hero;
+              private final Paint paint=new Paint(Paint.ANTI_ALIAS_FLAG|Paint.FILTER_BITMAP_FLAG);
+              private final TextPaint words=new TextPaint(Paint.ANTI_ALIAS_FLAG);
+              private Bitmap previous,soft;
+              private String filmTitle="";
+              CinemaArtwork(Context context,boolean hero){super(context);this.hero=hero;setScaleType(ScaleType.FIT_XY);}
+              boolean isHero(){return hero;}
+              void setFilmTitle(String title){filmTitle=title==null?"":title;invalidate();}
+              private void bitmap(Canvas c,Bitmap b,float l,float t,float r,float bottom,int alpha){
+                  paint.setShader(null);paint.setAlpha(alpha);c.drawBitmap(b,null,new RectF(l,t,r,bottom),paint);paint.setAlpha(255);
+              }
+              private void gradient(Canvas c,float w,float h,boolean horizontal,int[] colors,float[] stops){
+                  paint.setAlpha(255);paint.setShader(new LinearGradient(0,0,horizontal?w:0,horizontal?0:h,colors,stops,Shader.TileMode.CLAMP));
+                  c.drawRect(0,0,w,h,paint);paint.setShader(null);
+              }
+              @Override protected void onDraw(Canvas c){
+                  float w=getWidth(),h=getHeight();if(w<=0||h<=0)return;
+                  c.drawColor(DARK);
+                  Drawable drawable=getDrawable();
+                  Bitmap b=drawable instanceof BitmapDrawable?((BitmapDrawable)drawable).getBitmap():null;
+                  if(b!=null&&!b.isRecycled()){
+                      float ratio=b.getWidth()/(float)b.getHeight();
+                      if(ratio>=1.35f){
+                          // Wide assets fill the top, preserving aspect ratio. Keep centre subjects visible.
+                          float scale=Math.max(w/b.getWidth(),h/b.getHeight());
+                          float bw=b.getWidth()*scale,bh=b.getHeight()*scale;
+                          // For a very wide hero, keep vertical composition when center cropping would remove too much.
+                          if(hero&&bh>h*1.35f){
+                              paint.setColor(0xff101a29);c.drawRect(0,0,w,h,paint);
+                              scale=h/b.getHeight();bw=b.getWidth()*scale;bh=h;
+                              if(bw<w){
+                                  if(previous!=b){previous=b;soft=Bitmap.createScaledBitmap(b,24,14,true);}
+                                  bitmap(c,soft,0,0,w,h,125);
+                                  bitmap(c,b,w-bw,0,w,h,255);
+                              }else bitmap(c,b,(w-bw)/2,0,(w+bw)/2,h,255);
+                          }else bitmap(c,b,(w-bw)/2,(h-bh)*.35f,(w+bw)/2,(h-bh)*.35f+bh,255);
+                      }else{
+                          if(previous!=b){previous=b;soft=Bitmap.createScaledBitmap(b,20,28,true);}
+                          bitmap(c,soft,0,0,w,h,115);
+                          // Use the entire real cover as a right-hand artwork panel, never stretch it.
+                          float ph=h*(hero?.96f:1f),pw=ph*ratio;
+                          float right=hero?w*.95f:w;
+                          float top=(h-ph)*.5f;
+                          bitmap(c,b,right-pw,top,right,top+ph,255);
+                          gradient(c,w,h,true,new int[]{0xeb07090e,0xd007090e,0x3007090e,0x0007090e},
+                              new float[]{0f,hero?.45f:.30f,hero?.70f:.57f,1f});
+                          if(!hero){
+                              words.setColor(Color.WHITE);words.setTypeface(Typeface.create("sans-serif-medium",Typeface.BOLD));
+                              words.setTextSize(Math.max(12f,h*.15f));
+                              String title=TextUtils.ellipsize(filmTitle,words,w*.46f,TextUtils.TruncateAt.END).toString();
+                              c.drawText(title,w*.055f,h*.49f,words);
+                          }
+                      }
+                  }else{
+                      gradient(c,w,h,true,new int[]{DARK,0xff142438,0xff22334b},null);
+                  }
+                  if(hero){
+                      gradient(c,w,h,true,new int[]{0xf907090e,0xe807090e,0x8507090e,0x0007090e},new float[]{0f,.25f,.55f,1f});
+                      gradient(c,w,h,false,new int[]{0x8007090e,0x0007090e,0x1507090e,DARK},new float[]{0f,.18f,.68f,1f});
+                  }
+              }
+          }
+          ''',encoding='utf-8')
+          print('PASS: v1.1.7 adaptive cinematic art, landscape resume cards, protected rails and discovery prepared')
+          gradle=root/'app/build.gradle'
+          s=gradle.read_text(encoding='utf-8')
+          s=once(s,'versionCode 31','versionCode 33')
+          s=once(s,"versionName '1.1.5'","versionName '1.1.7'")
+          gradle.write_text(s,encoding='utf-8')
+          # v1.1.7: optional TMDB enrichment, strictly independent of playback.
+          p=java/'Tmdb.java';p.write_text('package com.example.einthusantv;\n\nimport android.app.Activity;\nimport android.content.Context;\nimport android.content.SharedPreferences;\nimport android.net.Uri;\nimport org.json.*;\nimport java.io.*;\nimport java.net.*;\nimport java.text.Normalizer;\nimport java.util.*;\nimport java.util.concurrent.*;\n\n/** Optional enrichment. Never controls entitlement, playback, or offline storage. */\nfinal class Tmdb {\n    interface Result { void accept(JSONObject data); }\n    private static final String API="https://api.themoviedb.org/3";\n    private static final long TTL=14L*24*60*60*1000, MISS_TTL=24L*60*60*1000;\n    private final Context app;\n    private final SharedPreferences cache;\n    private final ExecutorService worker=Executors.newSingleThreadExecutor();\n    private final Map<String,ArrayList<Result>> pending=new HashMap<>();\n    private final LinkedHashMap<String,Film> catalogue=new LinkedHashMap<>();\n    private volatile long blockedUntil=0;\n    Tmdb(Context c){app=c.getApplicationContext();cache=app.getSharedPreferences("elil_tmdb_metadata_v1",Context.MODE_PRIVATE);}\n    static String key(Film f){return f.language+":"+f.id;}\n    static String lang(String s){switch(s.toLowerCase(Locale.ROOT)){\n        case "tamil":return "ta";case "telugu":return "te";case "malayalam":return "ml";case "hindi":return "hi";\n        case "kannada":return "kn";case "bengali":return "bn";case "marathi":return "mr";case "punjabi":return "pa";default:return "";}}\n    static String normal(String s){return Normalizer.normalize(s==null?"":s,Normalizer.Form.NFKC).toLowerCase(Locale.ROOT).replaceAll("[^\\\\p{L}\\\\p{M}\\\\p{N}]","");}\n    static String cleanTitle(String s){return s.replaceFirst("\\\\s*\\\\((?:19|20)\\\\d{2}\\\\)\\\\s*$","").trim();}\n    static String year(String s){java.util.regex.Matcher m=java.util.regex.Pattern.compile("\\\\((19\\\\d{2}|20\\\\d{2})\\\\)\\\\s*$").matcher(s);return m.find()?m.group(1):"";}\n    static String string(JSONObject o,String k){return o==null||o.isNull(k)?"":o.optString(k,"");}\n    static String image(JSONObject o,String k,String size){String p=string(o,k);return p.matches("/[A-Za-z0-9_.-]+")?"https://image.tmdb.org/t/p/"+size+p:"";}\n    boolean enabled(){return !BuildConfig.TMDB_TOKEN.isEmpty();}\n    void register(Film f){if(f==null)return;catalogue.put(key(f),f);while(catalogue.size()>800)catalogue.remove(catalogue.keySet().iterator().next());}\n    List<Film> films(String language){ArrayList<Film> list=new ArrayList<>();for(Film f:catalogue.values())if(language.equals(f.language))list.add(f);return list;}\n    JSONObject cached(Film f){try{JSONObject v=new JSONObject(cache.getString(key(f),"{}"));long age=System.currentTimeMillis()-v.optLong("at");return age<TTL?v.optJSONObject("data"):null;}catch(Exception e){return null;}}\n    private boolean negative(Film f){try{JSONObject v=new JSONObject(cache.getString(key(f),"{}"));return v.optBoolean("miss")&&System.currentTimeMillis()-v.optLong("at")<MISS_TTL;}catch(Exception e){return false;}}\n    private void save(Film f,JSONObject data)throws Exception{\n        JSONObject row=new JSONObject().put("at",System.currentTimeMillis()).put("miss",data==null);\n        if(data!=null)row.put("data",data);\n        SharedPreferences.Editor e=cache.edit();Map<String,?> all=cache.getAll();\n        if(all.size()>800){int n=0;for(String k:all.keySet()){e.remove(k);if(++n>=100)break;}}\n        e.putString(key(f),row.toString()).apply();\n    }\n    void request(Activity a,Film f,boolean explicit,Result result){\n        register(f);JSONObject have=cached(f);if(have!=null){result.accept(have);return;}\n        if(!enabled()||negative(f)||(!explicit&&ConnectionMode.mobile(a))||System.currentTimeMillis()<blockedUntil){result.accept(null);return;}\n        String k=key(f);synchronized(pending){ArrayList<Result> waiting=pending.get(k);if(waiting!=null){waiting.add(result);return;}\n            if(pending.size()>=32){result.accept(null);return;}waiting=new ArrayList<>();waiting.add(result);pending.put(k,waiting);}\n        worker.submit(()->{JSONObject data=null;try{if(System.currentTimeMillis()>=blockedUntil){data=match(f);save(f,data);}}catch(Exception ignored){}\n            final JSONObject out=data;ArrayList<Result> callbacks;synchronized(pending){callbacks=pending.remove(k);}\n            if(callbacks!=null)a.runOnUiThread(()->{if(!a.isFinishing()&&!a.isDestroyed())for(Result cb:callbacks)cb.accept(out);});});\n    }\n    private JSONObject get(String path)throws Exception{\n        HttpURLConnection c=(HttpURLConnection)new URL(API+path).openConnection();\n        try{c.setInstanceFollowRedirects(false);c.setConnectTimeout(6000);c.setReadTimeout(8000);c.setRequestProperty("Authorization","Bearer "+BuildConfig.TMDB_TOKEN);c.setRequestProperty("Accept","application/json");\n            int status=c.getResponseCode();if(status==429){blockedUntil=System.currentTimeMillis()+60000;throw new IOException("rate limited");}\n            if(status==401||status==403){blockedUntil=System.currentTimeMillis()+300000;throw new IOException("TMDB authentication failed");}\n            if(status!=200)throw new IOException("TMDB HTTP "+status);\n            try(InputStream in=c.getInputStream();ByteArrayOutputStream out=new ByteArrayOutputStream()){byte[] b=new byte[8192];int n;while((n=in.read(b))!=-1){if(out.size()+n>2*1024*1024)throw new IOException("large response");out.write(b,0,n);}return new JSONObject(out.toString("UTF-8"));}\n        }finally{c.disconnect();}\n    }\n    static JSONObject choose(JSONArray results,String title,String language){\n        String expected=lang(language),needle=normal(cleanTitle(title)),y=year(title);if(expected.isEmpty()||needle.isEmpty()||results==null)return null;\n        JSONObject match=null;for(int i=0;i<results.length();i++){JSONObject r=results.optJSONObject(i);if(r==null||r.optBoolean("adult")||!expected.equals(string(r,"original_language")))continue;\n            if(!needle.equals(normal(string(r,"title")))&&!needle.equals(normal(string(r,"original_title"))))continue;\n            if(!y.isEmpty()&&!string(r,"release_date").startsWith(y+"-"))continue;\n            if(match!=null&&match.optInt("id")!=r.optInt("id"))return null;match=r;\n        }return match;\n    }\n    private JSONObject match(Film f)throws Exception{\n        String expected=lang(f.language);if(expected.isEmpty()||f.title.equals("Title unavailable"))return null;\n        JSONObject search=get("/search/movie?include_adult=false&language=en-US&query="+Uri.encode(cleanTitle(f.title)));\n        // Search several result pages: English titles such as Leo are often duplicated.\n        // Never accept an English-original result in a Tamil catalogue.\n        JSONArray candidates=new JSONArray();\n        JSONArray first=search.optJSONArray("results");if(first!=null)for(int i=0;i<first.length();i++)candidates.put(first.opt(i));\n        int pages=Math.min(4,Math.max(1,search.optInt("total_pages",1)));\n        for(int page=2;page<=pages;page++){\n            JSONArray more=get("/search/movie?include_adult=false&language=en-US&query="+Uri.encode(cleanTitle(f.title))+"&page="+page).optJSONArray("results");\n            if(more!=null)for(int i=0;i<more.length();i++)candidates.put(more.opt(i));\n        }\n        JSONObject selected=choose(candidates,f.title,f.language);if(selected==null)return null;\n        int id=selected.optInt("id");if(id<=0)return null;\n        JSONObject d=get("/movie/"+id+"?language=en-US&append_to_response=credits,images,recommendations&include_image_language="+expected+",en,null");\n        if(d.optInt("id")!=id||!expected.equals(string(d,"original_language")))return null;\n        // Cache only the fields used by the application, not the full credits/images response.\n        JSONObject out=new JSONObject();for(String k:new String[]{"id","title","original_language","release_date","runtime","overview","vote_average","vote_count","backdrop_path","poster_path"})if(d.has(k))out.put(k,d.get(k));\n        JSONArray genres=new JSONArray();JSONArray g=d.optJSONArray("genres");if(g!=null)for(int i=0;i<g.length();i++){JSONObject x=g.optJSONObject(i);if(x!=null)genres.put(string(x,"name"));}out.put("genres",genres);\n        JSONObject credits=d.optJSONObject("credits");JSONArray cast=new JSONArray(),crew=new JSONArray();if(credits!=null){JSONArray c=credits.optJSONArray("cast"),cr=credits.optJSONArray("crew");\n            if(c!=null)for(int i=0;i<Math.min(12,c.length());i++){JSONObject x=c.optJSONObject(i);if(x!=null)cast.put(new JSONObject().put("id",x.optInt("id")).put("name",string(x,"name")).put("character",string(x,"character")).put("profile_path",string(x,"profile_path")));}\n            if(cr!=null)for(int i=0;i<cr.length();i++){JSONObject x=cr.optJSONObject(i);if(x!=null&&"Director".equals(string(x,"job")))crew.put(new JSONObject().put("id",x.optInt("id")).put("name",string(x,"name")));}}\n        out.put("cast",cast).put("directors",crew);\n        JSONObject images=d.optJSONObject("images");JSONArray logos=images==null?null:images.optJSONArray("logos");if(logos!=null){for(String l:new String[]{expected,"en"}){boolean found=false;for(int i=0;i<logos.length();i++){JSONObject x=logos.optJSONObject(i);if(x!=null&&l.equals(string(x,"iso_639_1"))&&x.optInt("width")>=250){out.put("logo_path",string(x,"file_path"));found=true;break;}}if(found)break;}}\n        JSONArray rec=new JSONArray();JSONObject recommendations=d.optJSONObject("recommendations");JSONArray rows=recommendations==null?null:recommendations.optJSONArray("results");if(rows!=null)for(int i=0;i<rows.length();i++){JSONObject x=rows.optJSONObject(i);if(x!=null)rec.put(x.optInt("id"));}out.put("recommendations",rec);return out;\n    }\n    static List<String> names(JSONObject d,String key){List<String> out=new ArrayList<>();JSONArray a=d==null?null:d.optJSONArray(key);if(a!=null)for(int i=0;i<a.length();i++){Object v=a.opt(i);String s=v instanceof JSONObject?string((JSONObject)v,"name"):String.valueOf(v);if(!s.isEmpty())out.add(s);}return out;}\n    static String facts(JSONObject d){if(d==null)return "";ArrayList<String> bits=new ArrayList<>();String date=string(d,"release_date");if(date.length()>=4)bits.add(date.substring(0,4));int mins=d.optInt("runtime");if(mins>0)bits.add((mins/60)+"h "+(mins%60)+"m");List<String> genres=names(d,"genres");if(!genres.isEmpty())bits.add(android.text.TextUtils.join(" / ",genres));if(d.optInt("vote_count")>0)bits.add(String.format(Locale.UK,"★ %.1f TMDB",d.optDouble("vote_average")));return android.text.TextUtils.join("  ·  ",bits);}\n    static int similarity(JSONObject a,JSONObject b){if(a==null||b==null||a.optInt("id")==b.optInt("id"))return 0;int score=0;JSONArray r=a.optJSONArray("recommendations");if(r!=null)for(int i=0;i<r.length();i++)if(r.optInt(i)==b.optInt("id"))score+=10;\n        for(String k:new String[]{"genres","cast","directors"}){Set<String> x=new HashSet<>(names(a,k));for(String v:names(b,k))if(x.contains(v))score+=k.equals("genres")?2:k.equals("cast")?3:5;}return score;}\n    void shutdown(){worker.shutdownNow();}\n}\n',encoding='utf-8')
+          p=java/'MainActivity.java';s=p.read_text(encoding='utf-8')
+          s=once(s,'import java.util.ArrayList;','import org.json.JSONObject;\nimport org.json.JSONArray;\nimport java.util.ArrayList;')
+          s=once(s,'    private TextView heroSave;','    private TextView heroSave;\n'+'    private Tmdb tmdb;\n    private Tmdb metadata(){if(tmdb==null)tmdb=new Tmdb(this);return tmdb;}\n    private final java.util.WeakHashMap<ImageView,String> artTargets=new java.util.WeakHashMap<>();\n    private RailState recommendationRail;\n    private boolean recommendationScheduled=false;\n    private Film recommendationSeed;\n    private void enrichArt(ImageView view,Film f,boolean wide,boolean explicit){\n        final String target=key(f);artTargets.put(view,target);\n        metadata().request(this,f,explicit,d->{\n            if(!target.equals(artTargets.get(view)))return;\n            String url=Tmdb.image(d,wide?"backdrop_path":"poster_path",wide?(ConnectionMode.mobile(this)?"w780":"w1280"):"w342");\n            if(!url.isEmpty())images.loadUpgrade(this,view,url,wide);\n            else if(wide&&!ConnectionMode.mobile(this)){\n                String fallback=source.landscapeFor(f);\n                if(!TextUtils.isEmpty(fallback)&&!fallback.equals(f.poster))images.loadUpgrade(this,view,fallback,true);\n                else if(view instanceof CinemaArtwork&&((CinemaArtwork)view).isHero()){\n                    fallback=source.highResFor(f);if(!TextUtils.isEmpty(fallback)&&!fallback.equals(f.poster))images.loadUpgrade(this,view,fallback,false);\n                }\n            }\n            if(d==null)return;\n            if(view==heroArt&&"home".equals(mode)&&featured!=null&&target.equals(key(featured))){\n                if(heroKicker!=null)heroKicker.setText(capitalize(f.language).toUpperCase(Locale.ROOT)+"  ·  "+Tmdb.facts(d));\n                if(heroDesc!=null&&!Tmdb.string(d,"overview").isEmpty())heroDesc.setText(Tmdb.string(d,"overview"));\n            }\n            scheduleRecommendations();\n        });\n    }\n    private void scheduleRecommendations(){\n        if(recommendationScheduled||!"home".equals(mode)||recommendationRail==null)return;\n        recommendationScheduled=true;ui.postDelayed(()->{recommendationScheduled=false;refreshRecommendations();},350);\n    }\n    private void startRecommendations(){\n        recommendationRail=null;recommendationSeed=null;\n        for(ViewingStore.Entry e:viewing.recentlyWatched())if(language.equals(e.film.language)){recommendationSeed=e.film;break;}\n        if(recommendationSeed==null||!metadata().enabled())return;\n        RailState r=createRail("Because you watched "+recommendationSeed.title,true);\n        recommendationRail=r;\n        // Until a genuine metadata match is found, show no empty recommendation shelf.\n        r.rail.setVisibility(View.GONE);\n        View header=(View)r.rail.getTag();if(header!=null){header.setVisibility(View.GONE);if(header instanceof ViewGroup&&((ViewGroup)header).getChildCount()>0)((ViewGroup)header).getChildAt(0).setOnClickListener(v->showRecommendationList(r));}\n        metadata().request(this,recommendationSeed,false,d->scheduleRecommendations());\n        scheduleRecommendations();\n    }\n    private void showRecommendationList(RailState rail){\n        ArrayList<Film> list=new ArrayList<>();for(int i=0;i<rail.items.getChildCount();i++){Object t=rail.items.getChildAt(i).getTag();if(t instanceof PosterProgress)list.add(((PosterProgress)t).film);}\n        if(list.isEmpty())return;String[] labels=new String[list.size()];for(int i=0;i<labels.length;i++)labels[i]=list.get(i).title;\n        new AlertDialog.Builder(this).setTitle(rail.section).setItems(labels,(d,i)->details(list.get(i))).setNegativeButton("Close",null).show();\n    }\n    private void refreshRecommendations(){\n        RailState r=recommendationRail;Film seed=recommendationSeed;\n        if(!"home".equals(mode)||r==null||seed==null||r.generation!=generation)return;\n        JSONObject d=metadata().cached(seed);if(d==null)return;\n        ArrayList<Film> candidates=new ArrayList<>(metadata().films(language));\n        candidates.sort((a,b)->Integer.compare(Tmdb.similarity(d,metadata().cached(b)),Tmdb.similarity(d,metadata().cached(a))));\n        for(Film f:candidates){if(r.items.getChildCount()>=12)break;\n            if(key(f).equals(key(seed))||Tmdb.similarity(d,metadata().cached(f))<=0||!r.known.add(key(f)))continue;\n            ViewingStore.Entry e=viewing.entry(f);if(e!=null&&e.completed)continue;\n            r.items.addView(railMovieCard(r,f));\n        }\n        if(r.items.getChildCount()>0){r.rail.setVisibility(View.VISIBLE);View header=(View)r.rail.getTag();if(header!=null)header.setVisibility(View.VISIBLE);}\n    }\n    private void metadataCredits(){\n        LinearLayout wrap=column();wrap.setPadding(dp(24),dp(12),dp(24),dp(12));\n        ImageView logo=new ImageView(this);logo.setAdjustViewBounds(true);logo.setScaleType(ImageView.ScaleType.FIT_CENTER);\n        int res=getResources().getIdentifier("tmdb_attribution","drawable",getPackageName());\n        if(res!=0){logo.setImageResource(res);wrap.addView(logo,size(130,42,0,12));}\n        TextView notice=text("This product uses the TMDB API but is not endorsed or certified by TMDB.\\n\\nMovie data and artwork: The Movie Database (themoviedb.org).\\n\\n"+(metadata().enabled()?"TMDB configured":"TMDB not configured"),14,WHITE,false);\n        wrap.addView(notice,size(-1,-2,0,10));\n        new AlertDialog.Builder(this).setTitle("TMDB / About").setView(wrap).setPositiveButton("Close",null).show();\n    }\n    private void discoveryMenu(){\n        new AlertDialog.Builder(this).setTitle("Discover movies").setItems(new String[]{"Search title, actor, director or genre","Browse genres","Browse actors","Browse directors","Browse decades","TMDB / About"},(d,i)->{\n            if(i==0){EditText e=new EditText(this);e.setSingleLine(true);e.setHint("Title, actor, director or genre");new AlertDialog.Builder(this).setTitle("Search indexed films").setView(e).setPositiveButton("Search",(x,w)->metadataResults("Search: "+e.getText().toString(),"all",e.getText().toString())).setNegativeButton("Cancel",null).show();}\n            else if(i==5)metadataCredits();else metadataChoices(new String[]{"","genres","cast","directors","decade"}[i]);\n        }).show();\n    }\n    private List<String> metadataValues(JSONObject d,String type){\n        if(d==null)return java.util.Collections.emptyList();\n        if("decade".equals(type)){String y=Tmdb.string(d,"release_date");return y.matches("[0-9]{4}-.*")?java.util.Collections.singletonList(y.substring(0,3)+"0s"):java.util.Collections.emptyList();}\n        return Tmdb.names(d,type);\n    }\n    private void metadataChoices(String type){\n        java.util.TreeSet<String> names=new java.util.TreeSet<>(String.CASE_INSENSITIVE_ORDER);\n        for(Film f:metadata().films(language))names.addAll(metadataValues(metadata().cached(f),type));\n        if(names.isEmpty()){Toast.makeText(this,"No matching metadata indexed yet. Browse more films first.",Toast.LENGTH_LONG).show();return;}\n        String[] options=names.toArray(new String[0]);new AlertDialog.Builder(this).setTitle("Discover · "+capitalize(language)).setItems(options,(d,i)->metadataResults(options[i],type,options[i])).setNegativeButton("Close",null).show();\n    }\n    private void metadataResults(String title,String type,String term){metadataResults(title,type,term,language);}\n    private void metadataResults(String title,String type,String term,String lang){\n        String needle=Tmdb.normal(term);if(needle.isEmpty())return;ArrayList<Film> matches=new ArrayList<>();\n        for(Film f:metadata().films(lang)){JSONObject d=metadata().cached(f);boolean match=false;\n            if("all".equals(type)){match=Tmdb.normal(f.title).contains(needle);for(String k:new String[]{"genres","cast","directors"})for(String v:metadataValues(d,k))if(Tmdb.normal(v).contains(needle))match=true;}\n            else for(String v:metadataValues(d,type))if(Tmdb.normal(v).equals(needle))match=true;\n            if(match)matches.add(f);\n        }\n        if(matches.isEmpty()){new AlertDialog.Builder(this).setTitle(title).setMessage("No matches in films indexed so far. Browse more of the catalogue to expand discovery.").setPositiveButton("Close",null).show();return;}\n        String[] labels=new String[matches.size()];for(int i=0;i<labels.length;i++){Film f=matches.get(i);String facts=Tmdb.facts(metadata().cached(f));labels[i]=f.title+(facts.isEmpty()?"":" · "+facts);}\n        new AlertDialog.Builder(this).setTitle(title+" · "+matches.size()+" indexed films").setItems(labels,(d,i)->{if("details".equals(mode)&&selected!=null&&!key(selected).equals(key(matches.get(i))))detailTrail.push(selected);details(matches.get(i));}).setNegativeButton("Close",null).show();\n    }\n    private void enrichDetails(Film film,TextView tag,TextView intro){\n        final LinearLayout target=page;final LinearLayout section=column();section.setPadding(dp(38),dp(4),dp(38),dp(8));\n        page.addView(section,size(-1,-2,0,12));\n        metadata().request(this,film,true,d->{if(d==null||page!=target||!"details".equals(mode)||selected!=film)return;\n            String facts=Tmdb.facts(d);if(!facts.isEmpty()){tag.setText(capitalize(film.language).toUpperCase(Locale.ROOT)+" · "+facts);tag.setLetterSpacing(0f);}\n            String overview=Tmdb.string(d,"overview");if(!overview.isEmpty())intro.setText(overview);\n            String logoUrl=Tmdb.image(d,"logo_path","w500");if(!logoUrl.isEmpty()){ImageView logo=new ImageView(this);logo.setScaleType(ImageView.ScaleType.FIT_START);section.addView(logo,size(180,48,0,6));images.load(this,logo,logoUrl);}\n            section.addView(text("About this film",18,WHITE,true),size(-1,35,0,5));\n            if(!facts.isEmpty())section.addView(text(facts,13,GOLD,false),size(-1,-2,0,8));\n            if(!overview.isEmpty()){TextView full=text(overview,13,WHITE,false);full.setMaxLines(9);section.addView(full,size(-1,-2,0,8));}\n            for(String director:Tmdb.names(d,"directors"))section.addView(action("Director: "+director+"  ›",()->metadataResults(director,"directors",director,film.language),false),size(-1,40,0,5));\n            JSONArray cast=d.optJSONArray("cast");if(cast!=null&&cast.length()>0){section.addView(text("Cast",17,WHITE,true),size(-1,30,0,4));\n                for(int i=0;i<Math.min(8,cast.length());i++){JSONObject actor=cast.optJSONObject(i);String actorName=Tmdb.string(actor,"name");if(actorName.isEmpty())continue;\n                    section.addView(action(actorName+"  ·  "+Tmdb.string(actor,"character")+"  ›",()->metadataResults(actorName,"cast",actorName,film.language),false),size(-1,40,0,5));}}\n        });\n    }\n')
+          s=once(s,'        images.load(this,poster,film.poster);','        images.load(this,poster,film.poster);\n        enrichArt(poster,film,false,false);')
+          s=once(s,'        String poster=film.poster;\n        images.load(this,art,poster);','        String poster=film.poster;\n        images.load(this,art,poster);') if False else s
+          # Place TMDB request after the local artwork fallback has been scheduled.
+          start=s.index('    private void loadCinema(');end=s.index('    private int cinematicHeight()',start)
+          part=s[start:end];pos=part.index('        String wide=');endpart=part.rfind('    }');assert endpart>pos
+          part=part[:pos]+'        enrichArt(art,film,true, "details".equals(mode));\n'+part[endpart:];s=s[:start]+part+s[end:]
+          s=once(s,'        page.addView(header,size(-1,36,0,3));','        page.addView(header,size(-1,36,0,3));') if False else s
+          s=once(s,'        state.rail=new HorizontalScrollView(this);','        state.rail=new HorizontalScrollView(this);\n        state.rail.setTag(header);')
+          s=once(s,'        personalRail("Continue Watching",viewing.continueWatching());','        personalRail("Continue Watching",viewing.continueWatching());\n        startRecommendations();')
+          s=once(s,'        catalogueRail("Recently Added");','        LinearLayout discoverBar=row();discoverBar.setPadding(dp(62),0,dp(22),0);\n        discoverBar.addView(action("Discover by genre, actor or director  ›",this::discoveryMenu,false),size(-1,42,0,0));\n        page.addView(discoverBar,size(-1,48,0,6));\n        catalogueRail("Recently Added");')
+          # Genre search is also accessible via Settings and the sidebar's Search dialog entry.
+          s=once(s,'        settingsItem(list,"▣","Display Mode"','        settingsItem(list,"◇","Discover movies","Search indexed titles, actors, directors and genres",this::discoveryMenu);\n        settingsItem(list,"ⓘ","TMDB / About","Metadata and artwork attribution",this::metadataCredits);\n        settingsItem(list,"▣","Display Mode"')
+          s=once(s,'        addDiscovery(film);','        enrichDetails(film,tag,intro);\n        addDiscovery(film);')
+          # Reuse the existing same-language shelf, updating it to a similarity-based shelf only
+          # when real indexed matches exist. Do not replace rows while a viewer is focusing them.
+          start=s.index('    private void addDiscovery(Film film){');end=s.index('    private void fillDiscovery(',start)
+          part=s[start:end]
+          part=once(part,'        if(!found.isEmpty())fillDiscovery(shelf,items,found.values());','''        JSONObject seed=metadata().cached(film);
+                  ArrayList<Film> similar=new ArrayList<>();
+                  for(Film candidate:metadata().films(film.language))if(!key(candidate).equals(key(film))&&Tmdb.similarity(seed,metadata().cached(candidate))>0)similar.add(candidate);
+                  similar.sort((a,b)->Integer.compare(Tmdb.similarity(seed,metadata().cached(b)),Tmdb.similarity(seed,metadata().cached(a))));
+                  if(!similar.isEmpty()){heading.setText("More Like This");fillDiscovery(shelf,items,similar);}
+                  else if(!found.isEmpty())fillDiscovery(shelf,items,found.values());
+                  // A first visit may have no cached seed. Add an independent ranked shelf once
+                  // it resolves; keep the existing navigation stable.
+                  if(similar.isEmpty())metadata().request(this,film,true,d->{
+                      if(d==null||page!=detailPage||selected!=film||!"details".equals(mode)||shelf.hasFocus())return;
+                      ArrayList<Film> ranked=new ArrayList<>();for(Film f:metadata().films(film.language))
+                          if(!key(f).equals(key(film))&&Tmdb.similarity(d,metadata().cached(f))>0)ranked.add(f);
+                      ranked.sort((a,b)->Integer.compare(Tmdb.similarity(d,metadata().cached(b)),Tmdb.similarity(d,metadata().cached(a))));
+                      if(!ranked.isEmpty()){heading.setText("More Like This");items.removeAllViews();fillDiscovery(shelf,items,ranked);}
+                  });''')
+          # Avoid appending generic recommendations after a ranked shelf is already showing.
+          part=once(part,'                    if(found.isEmpty())items.removeAllViews();','                    if("More Like This".contentEquals(heading.getText()))return;\n                    if(found.isEmpty())items.removeAllViews();') if '                    if(found.isEmpty())items.removeAllViews();' in part else once(part,'                if(found.isEmpty())items.removeAllViews();','                if("More Like This".contentEquals(heading.getText()))return;\n                if(found.isEmpty())items.removeAllViews();')
+          s=s[:start]+part+s[end:]
+          s=once(s,'ui.removeCallbacks(heroRotate);priorToDetails=null;','ui.removeCallbacks(heroRotate);if(tmdb!=null)tmdb.shutdown();priorToDetails=null;')
+          p.write_text(s,encoding='utf-8')
+          # Cache artwork on disk in the bounded app cache (not offline film storage).
+          p=java/'PosterLoader.java';s=p.read_text(encoding='utf-8')
+          s=once(s,'    public void shutdown(){workers.shutdownNow();}','    private static final Object TMDB_DISK_LOCK=new Object();\n    private static java.io.File tmdbFile(Activity activity,String address,int maxSide){\n        if(!address.startsWith("https://image.tmdb.org/t/p/"))return null;\n        try{\n            java.io.File dir=new java.io.File(activity.getCacheDir(),"tmdb_art_v1");\n            if(!dir.isDirectory()&&!dir.mkdirs())return null;\n            byte[] bytes=java.security.MessageDigest.getInstance("SHA-256").digest((address+"|"+maxSide).getBytes(java.nio.charset.StandardCharsets.UTF_8));\n            StringBuilder id=new StringBuilder();for(byte b:bytes)id.append(String.format(java.util.Locale.ROOT,"%02x",b&255));\n            return new java.io.File(dir,id+".img");\n        }catch(Exception ignored){return null;}\n    }\n    private static Bitmap readDisk(Activity activity,String address,int maxSide){\n        java.io.File f=tmdbFile(activity,address,maxSide);if(f==null)return null;\n        synchronized(TMDB_DISK_LOCK){\n            if(!f.isFile())return null;Bitmap bmp=BitmapFactory.decodeFile(f.getAbsolutePath());\n            if(bmp==null)f.delete();else f.setLastModified(System.currentTimeMillis());return bmp;\n        }\n    }\n    private static void saveDisk(Activity activity,String address,int maxSide,Bitmap bitmap){\n        java.io.File f=tmdbFile(activity,address,maxSide);if(f==null||bitmap==null)return;\n        synchronized(TMDB_DISK_LOCK){\n            if(f.isFile())return;java.io.File temp=null;\n            try{temp=java.io.File.createTempFile("tmdb-",".tmp",f.getParentFile());\n                try(java.io.FileOutputStream out=new java.io.FileOutputStream(temp)){\n                    if(!bitmap.compress(bitmap.hasAlpha()?Bitmap.CompressFormat.PNG:Bitmap.CompressFormat.JPEG,88,out))return;\n                }\n                if(temp.length()<=6*1024*1024)temp.renameTo(f);\n                java.io.File[] files=f.getParentFile().listFiles((dir,name)->name.endsWith(".img"));\n                if(files!=null){long total=0;for(java.io.File x:files)total+=x.length();java.util.Arrays.sort(files,(a,b)->Long.compare(a.lastModified(),b.lastModified()));\n                    for(java.io.File x:files){if(total<=60L*1024*1024)break;long size=x.length();if(x.delete())total-=size;}}\n            }catch(Exception ignored){}finally{if(temp!=null)temp.delete();}\n        }\n    }\n'+'\n    public void shutdown(){workers.shutdownNow();}')
+          a=s.index('    public void load(');b=s.index('    private static Bitmap readBounded(',a);sub=s[a:b]
+          sub=once(sub,'                con=(HttpURLConnection)new URL(address).openConnection();','''                Bitmap disk=readDisk(activity,address,maxSide);
+                          if(disk!=null){
+                              synchronized(cache){cache.put(cacheKey,disk);}
+                              activity.runOnUiThread(()->{if(!activity.isFinishing()&&address.equals(view.getTag())){view.setImageBitmap(disk);view.setAlpha(intendedAlpha);}});
+                              return;
+                          }
+                          con=(HttpURLConnection)new URL(address).openConnection();''')
+          sub=once(sub,'                if(bmp==null)return;','                if(bmp==null)return;\n                saveDisk(activity,address,maxSide,bmp);')
+          s=s[:a]+sub+s[b:]
+          s=once(s,'                if(bmp==null){\n                    con=(HttpURLConnection)new URL(address).openConnection();','                if(bmp==null)bmp=readDisk(activity,address,maxSide);\n                if(bmp==null){\n                    con=(HttpURLConnection)new URL(address).openConnection();')
+          s=once(s,'                    if(bmp==null)return;synchronized(cache){cache.put(cacheKey,bmp);}','                    if(bmp==null)return;saveDisk(activity,address,maxSide,bmp);synchronized(cache){cache.put(cacheKey,bmp);}')
+          p.write_text(s,encoding='utf-8')
+
+          # Add a BuildConfig field, but never write the real token into the generated source ZIP.
+          gradle=root/'app/build.gradle';s=gradle.read_text(encoding='utf-8')
+          s=once(s,'defaultConfig {','''defaultConfig {
+                  def tmdbToken = System.getenv('TMDB_READ_ACCESS_TOKEN') ?: ''
+                  if (!tmdbToken.matches('[A-Za-z0-9._-]*')) throw new GradleException('Invalid TMDB token format')
+                  buildConfigField 'String', 'TMDB_TOKEN', '"' + tmdbToken + '"' ''')
+          gradle.write_text(s,encoding='utf-8')
+          print('PASS: v1.1.7 metadata, discovery and recommendation source generated')
+          PY
+          test -f ElilTV-PIJIN-v117/settings.gradle
+          zip -q -r Ezhil-TV-v1.1.7-Discovery-Complete.zip ElilTV-PIJIN-v117
+
+      - name: Upload complete source project
+        uses: actions/upload-artifact@v4
+        with:
+          name: Ezhil-TV-v1.1.7-Complete-Source
+          path: Ezhil-TV-v1.1.7-Discovery-Complete.zip
+          if-no-files-found: error
+          retention-days: 90
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Gradle 8.9
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      - name: Install Android SDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          SDK_DIR="$HOME/android-sdk"
+          mkdir -p "$SDK_DIR/cmdline-tools"
+          curl -fsSL \
+            'https://dl.google.com/android/repository/commandlinetools-linux-13114758_latest.zip' \
+            -o /tmp/android-tools.zip
+          unzip -q /tmp/android-tools.zip -d /tmp/android-extracted
+          mv /tmp/android-extracted/cmdline-tools "$SDK_DIR/cmdline-tools/latest"
+          SDKMANAGER="$SDK_DIR/cmdline-tools/latest/bin/sdkmanager"
+          set +o pipefail
+          yes 2>/dev/null | "$SDKMANAGER" --sdk_root="$SDK_DIR" --licenses > /dev/null
+          set -o pipefail
+          "$SDKMANAGER" --sdk_root="$SDK_DIR" \
+            'platforms;android-35' 'build-tools;35.0.0' 'platform-tools'
+          echo "ANDROID_HOME=$SDK_DIR" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_DIR" >> "$GITHUB_ENV"
+
+      - name: Restore signing key
+        shell: bash
+        env:
+          ELIL_KEYSTORE_BASE64: ${{ secrets.ELIL_KEYSTORE_BASE64 }}
+          ELIL_KEYSTORE_PASSWORD: ${{ secrets.ELIL_KEYSTORE_PASSWORD }}
+          ELIL_KEY_PASSWORD: ${{ secrets.ELIL_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          test -n "$ELIL_KEYSTORE_BASE64"
+          test -n "$ELIL_KEYSTORE_PASSWORD"
+          test -n "$ELIL_KEY_PASSWORD"
+          printf '%s' "$ELIL_KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/elil-tv-release.jks"
+          chmod 600 "$RUNNER_TEMP/elil-tv-release.jks"
+          echo "ELIL_KEYSTORE_FILE=$RUNNER_TEMP/elil-tv-release.jks" >> "$GITHUB_ENV"
+
+      - name: Add official TMDB attribution mark
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq librsvg2-bin
+          mkdir -p app/src/main/res/drawable-nodpi
+          curl --fail --silent --show-error --location --max-time 45 'https://www.themoviedb.org/assets/2/v4/logos/v2/blue_square_2-d537fb228cf3ded904ef09b136fe3fec72548ebc1fea3fbbd1ad9e36364db38b.svg' -o "$RUNNER_TEMP/tmdb-logo.svg"
+          rsvg-convert -w 260 -a "$RUNNER_TEMP/tmdb-logo.svg" -o app/src/main/res/drawable-nodpi/tmdb_attribution.png
+          test -s app/src/main/res/drawable-nodpi/tmdb_attribution.png
+
+      - name: Build signed APK
+        shell: bash
+        env:
+          ELIL_KEYSTORE_PASSWORD: ${{ secrets.ELIL_KEYSTORE_PASSWORD }}
+          ELIL_KEY_PASSWORD: ${{ secrets.ELIL_KEY_PASSWORD }}
+          TMDB_READ_ACCESS_TOKEN: ${{ secrets.TMDB_READ_ACCESS_TOKEN }}
+        run: |
+          set -euo pipefail
+          test -n "$TMDB_READ_ACCESS_TOKEN" || { echo "Missing TMDB_READ_ACCESS_TOKEN repository secret"; exit 1; }
+          gradle assembleRelease --stacktrace
+
+      - name: Verify signed APK
+        shell: bash
+        run: |
+          set -euo pipefail
+          APK='app/build/outputs/apk/release/app-release.apk'
+          test -s "$APK"
+          "$ANDROID_SDK_ROOT/build-tools/35.0.0/apksigner" verify --verbose --print-certs "$APK"
+          "$ANDROID_SDK_ROOT/build-tools/35.0.0/aapt" dump badging "$APK" |
+            grep "package: name='com.example.einthusantv' versionCode='33' versionName='1.1.7'"
+          "$ANDROID_SDK_ROOT/build-tools/35.0.0/aapt" dump badging "$APK" | grep "sdkVersion:'23'"
+          python3 - "$APK" <<'PY'
+          import sys,zipfile
+          with zipfile.ZipFile(sys.argv[1]) as z:
+              names=set(z.namelist())
+              for abi in ('armeabi-v7a','arm64-v8a'):
+                  assert f'lib/{abi}/libvlc.so' in names, f'Missing LibVLC native library: {abi}'
+                  assert f'lib/{abi}/libvlcjni.so' in names, f'Missing LibVLC JNI: {abi}'
+              abis={n.split('/')[1] for n in names if n.startswith('lib/') and n.endswith('.so')}
+              assert abis=={'armeabi-v7a','arm64-v8a'}, f'Unexpected native ABIs: {abis}'
+              print('PASS: ARM-only embedded VLC')
+          PY
+          test "$(stat -c%s "$APK")" -lt 209715200
+          ls -lh "$APK"
+          cp "$APK" "$GITHUB_WORKSPACE/Elil-TV.apk"
+
+      - name: Upload signed APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Ezhil-TV-v1.1.7-SIGNED
+          path: Elil-TV.apk
+          if-no-files-found: error
+          retention-days: 90
+
+      - name: Publish GitHub release
+        if: github.ref == 'refs/tags/v1.1.7' && (github.event.repository.private || vars.ELIL_ALLOW_PUBLIC_TMDB_APK == 'true')
+        working-directory: ${{ github.workspace }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if gh release view v1.1.7 >/dev/null 2>&1; then
+            gh release upload v1.1.7 Elil-TV.apk --clobber
+          else
+            gh release create v1.1.7 Elil-TV.apk \
+              --title 'Ezhil TV v1.1.7 — TMDB & Movie Discovery' \
+              --notes 'TMDB artwork and movie metadata, indexed genre/cast/director discovery, language-aware matching and local profile recommendations. Retains ARM-only VLC and existing downloads.'
+          fi
+# END complete v1.1.7 workflow
