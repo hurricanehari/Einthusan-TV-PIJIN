@@ -2906,7 +2906,7 @@ jobs:
                   idleIndexBusy=true;
                   io.submit(()->{EinthusanClient.Page result=null;try{result=source.browse(cursor);}catch(Exception ignored){}final EinthusanClient.Page loadedPage=result;
                       runOnUiThread(()->{idleIndexBusy=false;if(loadedPage==null||isFinishing()||isDestroyed()||!indexEligible()||generation!=gen||!lang.equals(language))return;
-                          int attempts=0;for(Film f:loadedPage.films){if(!lang.equals(f.language))continue;metadata().register(f);if(attempts<2&&metadata().cached(f)==null&&metadata().enabled()){attempts++;metadata().request(this,f,false,d->{});}}
+                          int attempts=0;for(Film f:loadedPage.films){if(!lang.equals(f.language))continue;metadata().register(f);if(attempts<2&&metadata().cached(f)==null&&metadata().enabled()){attempts++;metadata().request(MainActivity.this,f,false,d->{});}}
                           String following=loadedPage.next==null?"":loadedPage.next;
                           boolean end=following.isEmpty()||following.equals(cursor)||!following.startsWith("https://einthusan.tv/movie/");
                           p.edit().putString("cursor:"+lang,following).putInt("pages:"+lang,p.getInt("pages:"+lang,0)+1).putBoolean("finished:"+lang,end).apply();
